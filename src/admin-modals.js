@@ -12,32 +12,35 @@ import {
   CheckCircle2,
   XCircle,
 } from 'lucide';
+import { getRequiredReviewerLabel } from './model.js';
 import { escapeHtml, iconSvg } from './admin-ui.js';
 
-export function renderSiteModal({ mode, draft, error, saving }) {
+export function renderSiteModal({ mode, draft, error, saving, canEditLinks = true, callerRole = 'super_admin' }) {
   const isEdit = mode === 'edit';
   const isSubmitApproval = mode === 'submit-approval';
+  const linksLocked = isEdit && !canEditLinks;
   const links = draft.links?.length ? draft.links : [{ label: '邀请链接', url: '', channel: 'web' }];
 
+  const requiredReviewer = getRequiredReviewerLabel(callerRole);
   const modalTitle = isEdit
     ? `编辑站点 · ${escapeHtml(draft.name)}`
     : isSubmitApproval
-      ? '提交新公益站（需超管审核）'
+      ? `提交新公益站（需 ${escapeHtml(requiredReviewer)} 审核）`
       : '新增站点（直接上架）';
 
-  const submitLabel = isSubmitApproval ? '提交给超管审核' : '保存到数据库';
+  const submitLabel = isSubmitApproval ? '提交审核' : '保存到数据库';
 
   const linksHtml = links
     .map(
       (link, idx) => `
       <div class="link-editor-row" data-link-index="${idx}">
-        <input type="text" class="input" data-link-field="label" placeholder="标签（如 邀请链接）" value="${escapeHtml(link.label)}" />
-        <input type="url" class="input" data-link-field="url" placeholder="https://..." value="${escapeHtml(link.url)}" />
-        <select class="select" data-link-field="channel" aria-label="渠道类型">
+        <input type="text" class="input" data-link-field="label" placeholder="标签（如 邀请链接）" value="${escapeHtml(link.label)}" ${linksLocked ? 'disabled' : ''} />
+        <input type="url" class="input" data-link-field="url" placeholder="https://..." value="${escapeHtml(link.url)}" ${linksLocked ? 'disabled' : ''} />
+        <select class="select" data-link-field="channel" aria-label="渠道类型" ${linksLocked ? 'disabled' : ''}>
           <option value="web" ${link.channel === 'web' ? 'selected' : ''}>网页</option>
           <option value="telegram" ${link.channel === 'telegram' ? 'selected' : ''}>TG</option>
         </select>
-        <button type="button" class="btn btn-icon btn-danger-ghost" data-remove-link="${idx}" title="删除此链接" aria-label="删除此链接" ${links.length <= 1 ? 'disabled' : ''}>${iconSvg(Trash2, 14, 2)}</button>
+        <button type="button" class="btn btn-icon btn-danger-ghost" data-remove-link="${idx}" title="删除此链接" aria-label="删除此链接" ${linksLocked || links.length <= 1 ? 'disabled' : ''}>${iconSvg(Trash2, 14, 2)}</button>
       </div>
     `
     )
@@ -53,7 +56,7 @@ export function renderSiteModal({ mode, draft, error, saving }) {
 
         <form id="site-editor-form" style="display: flex; flex-direction: column; min-height: 0; flex: 1;">
           <div class="modal-body">
-            ${isSubmitApproval ? `<div class="alert alert-info">${iconSvg(Lock, 15, 2)}<span>普通管理员新增的公益站会进入「投稿审核」队列，待超级管理员审核通过后才会显示到前台。</span></div>` : ''}
+            ${isSubmitApproval ? `<div class="alert alert-info">${iconSvg(Lock, 15, 2)}<span>当前等级新增的公益站会进入「投稿审核」队列，待 ${escapeHtml(requiredReviewer)} 审核通过后才会显示到前台。</span></div>` : ''}
             ${error ? `<div class="alert alert-danger" role="alert">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
 
             <div class="form-grid-2">
@@ -140,8 +143,12 @@ export function renderSiteModal({ mode, draft, error, saving }) {
 
             <div class="links-section">
               <div class="links-section-head">
-                <span class="form-label">邀请链接 *</span>
-                <button type="button" class="btn" id="add-link-row-btn" style="height: 28px; padding: 0 9px; font-size: 12px;">${iconSvg(Plus, 13, 2)}<span>添加链接</span></button>
+                <span class="form-label">邀请链接 * ${linksLocked ? '<span class="form-hint">（仅 L3 高级管理员及以上可修改）</span>' : ''}</span>
+                ${
+                  linksLocked
+                    ? `<span class="lock-note">${iconSvg(Lock, 12, 2.2)}<span>已锁定</span></span>`
+                    : `<button type="button" class="btn" id="add-link-row-btn" style="height: 28px; padding: 0 9px; font-size: 12px;">${iconSvg(Plus, 13, 2)}<span>添加链接</span></button>`
+                }
               </div>
               <div class="links-editor-list" id="links-editor-list">${linksHtml}</div>
             </div>
@@ -150,7 +157,7 @@ export function renderSiteModal({ mode, draft, error, saving }) {
               isSubmitApproval
                 ? `
               <div class="form-field" style="margin-top: 14px;">
-                <label class="form-label" for="field-submitter-note">给超级管理员的补充说明（选填）</label>
+                <label class="form-label" for="field-submitter-note">给审核员的补充说明（选填）</label>
                 <input class="input" id="field-submitter-note" placeholder="例如 已实测可用，请审核上架" value="${escapeHtml(draft.submitterNote || '')}" />
               </div>
             `

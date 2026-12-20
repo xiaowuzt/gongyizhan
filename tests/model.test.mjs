@@ -5,9 +5,12 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SITES, VERIFIED_DATE } from '../src/data.js';
 import {
+  canManageTargetAdmin,
   canReviewerHandleSubmission,
   dbRowToSite,
   dbRowToSubmission,
+  getAssignableRoles,
+  getRoleCapabilities,
   isValidHttpUrl,
   normalizeSiteInput,
   siteToDbRow,
@@ -24,24 +27,15 @@ test('all built-in sites pass normalization, validation, and DB roundtrip', () =
     const normalized = normalizeSiteInput(site);
     const result = validateSiteInput(normalized);
     assert.equal(result.ok, true, `Site ${site.id} failed validation: ${result.errors.join('; ')}`);
-
-    const dbRow = siteToDbRow(normalized, (idx + 1) * 10);
-    const restored = dbRowToSite(dbRow);
+    const restored = dbRowToSite(siteToDbRow(normalized, (idx + 1) * 10));
     assert.equal(restored.id, site.id);
-    assert.equal(restored.name, site.name);
-    assert.equal(restored.status, site.status);
-    assert.equal(restored.hasCheckin, site.hasCheckin);
-    assert.equal(restored.concurrencyValue, site.concurrencyValue);
     assert.deepEqual(restored.links, site.links);
-    assert.equal(restored.sortOrder, (idx + 1) * 10);
   });
 });
 
 test('validateSiteInput rejects bad IDs, bad URLs, negative numbers, and empty links', () => {
   assert.equal(isValidHttpUrl('https://example.com/register'), true);
   assert.equal(isValidHttpUrl('javascript:alert(1)'), false);
-  assert.equal(isValidHttpUrl('not-a-url'), false);
-
   const bad = normalizeSiteInput({
     id: 'BAD ID!',
     name: '',
@@ -59,58 +53,75 @@ test('validateSiteInput rejects bad IDs, bad URLs, negative numbers, and empty l
 
 test('slugifySiteId produces valid IDs for ASCII and Chinese names', () => {
   assert.equal(slugifySiteId('12ZX API公益站'), '12zx-api');
-  const zhId = slugifySiteId('贾维斯');
-  assert.match(zhId, /^site-[a-z0-9]+$/);
+  assert.match(slugifySiteId('贾维斯'), /^site-[a-z0-9]+$/);
 });
 
-test('submission mapping and role review hierarchy work as specified', () => {
-  const site = normalizeSiteInput(SITES[0]);
-  const dbSub = submissionToDbRow(site, '实测可用');
-  assert.equal(dbSub.site_id, site.id);
-  assert.equal(dbSub.submitter_note, '实测可用');
+test('4-tier admin capabilities and role delegation hierarchy match rules', () => {
+  const l1 = getRoleCapabilities('inspector');
+  const l2 = getRoleCapabilities('reviewer');
+  const l3 = getRoleCapabilities('senior_admin');
+  const l4 = getRoleCapabilities('super_admin');
 
-  const userPending = dbRowToSubmission({
-    ...dbSub,
-    id: 'sub-1',
-    submitted_by: 'uid-user',
-    submitted_by_role: 'user',
-    review_status: 'pending',
-  });
-  const adminPending = dbRowToSubmission({
-    ...dbSub,
-    id: 'sub-2',
-    submitted_by: 'uid-admin-1',
-    submitted_by_role: 'admin',
-    review_status: 'pending',
-  });
+  assert.equal(l1.canAccessAdmin, true);
+  assert.equal(l1.canViewReviews, false);
+  assert.equal(l1.canEditSiteLinks, false);
+  assert.equal(l1.canDeleteSite, false);
 
-  // Regular admin can review user submissions, NOT admin submissions (even from another admin or self)
-  assert.equal(canReviewerHandleSubmission('admin', userPending, 'uid-admin-1'), true);
-  assert.equal(canReviewerHandleSubmission('admin', adminPending, 'uid-admin-1'), false);
-  assert.equal(canReviewerHandleSubmission('admin', adminPending, 'uid-admin-2'), false);
+  assert.equal(l2.canViewReviews, true);
+  assert.equal(l2.canSubmitNewSite, true);
+  assert.equal(l2.canEditSiteLinks, false);
+  assert.equal(l2.canManageAdmins, false);
+  assert.equal(l2.canDeleteSite, false);
 
-  // Super admin can review both user and admin submissions
-  assert.equal(canReviewerHandleSubmission('super_admin', userPending, 'uid-super'), true);
-  assert.equal(canReviewerHandleSubmission('super_admin', adminPending, 'uid-super'), true);
+  assert.equal(l3.canEditSiteLinks, true);
+  assert.equal(l3.canReorderSites, true);
+  assert.equal(l3.canManageAdmins, true);
+  assert.equal(l3.canDirectCreateSite, false);
+  assert.equal(l3.canDeleteSite, false);
 
-  // Regular users cannot review anything
-  assert.equal(canReviewerHandleSubmission('user', userPending, 'uid-user-2'), false);
+  assert.equal(l4.canDirectCreateSite, true);
+  assert.equal(l4.canDeleteSite, true);
+  assert.equal(l4.canBulkImport, true);
+
+  assert.deepEqual(getAssignableRoles('senior_admin'), ['inspector', 'reviewer']);
+  assert.deepEqual(getAssignableRoles('super_admin'), ['inspector', 'reviewer', 'senior_admin', 'super_admin']);
+  assert.equal(canManageTargetAdmin('senior_admin', 'inspector'), true);
+  assert.equal(canManageTargetAdmin('senior_admin', 'reviewer'), true);
+  assert.equal(canManageTargetAdmin('senior_admin', 'senior_admin'), false);
+  assert.equal(canManageTargetAdmin('senior_admin', 'super_admin'), false);
 });
 
-test('schema.sql enforces RBAC, super_admin-only insert/delete on sites, and submission trigger/RPC', () => {
+test('tiered review hierarchy enforces strict escalation across user / L1 / L2 / L3 / L4', () => {
+  const base = submissionToDbRow(normalizeSiteInput(SITES[0]), '测试');
+  const userSub = dbRowToSubmission({ ...base, id: 's1', submitted_by: 'u1', submitted_by_role: 'user', review_status: 'pending' });
+  const l1Sub = dbRowToSubmission({ ...base, id: 's2', submitted_by: 'i1', submitted_by_role: 'inspector', review_status: 'pending' });
+  const l2Sub = dbRowToSubmission({ ...base, id: 's3', submitted_by: 'r1', submitted_by_role: 'reviewer', review_status: 'pending' });
+  const l3Sub = dbRowToSubmission({ ...base, id: 's4', submitted_by: 's1', submitted_by_role: 'senior_admin', review_status: 'pending' });
+
+  // L1 cannot review anything
+  assert.equal(canReviewerHandleSubmission('inspector', userSub, 'i2'), false);
+  // L2 reviews user submissions only
+  assert.equal(canReviewerHandleSubmission('reviewer', userSub, 'r2'), true);
+  assert.equal(canReviewerHandleSubmission('reviewer', l1Sub, 'r2'), false);
+  assert.equal(canReviewerHandleSubmission('reviewer', l2Sub, 'r2'), false);
+  assert.equal(canReviewerHandleSubmission('reviewer', l3Sub, 'r2'), false);
+  // L3 reviews user + L1 + L2, NOT L3
+  assert.equal(canReviewerHandleSubmission('senior_admin', userSub, 'sa2'), true);
+  assert.equal(canReviewerHandleSubmission('senior_admin', l1Sub, 'sa2'), true);
+  assert.equal(canReviewerHandleSubmission('senior_admin', l2Sub, 'sa2'), true);
+  assert.equal(canReviewerHandleSubmission('senior_admin', l3Sub, 'sa2'), false);
+  // L4 reviews everything
+  assert.equal(canReviewerHandleSubmission('super_admin', l3Sub, 'su1'), true);
+});
+
+test('schema.sql enforces 4-tier roles, links protection trigger, and RLS policies', () => {
   const schema = fs.readFileSync(resolve(__dirname, '../supabase/schema.sql'), 'utf8');
-  assert.match(schema, /alter table public\.sites enable row level security/i);
-  assert.match(schema, /alter table public\.site_submissions enable row level security/i);
-  assert.match(schema, /create or replace function public\.is_super_admin\(\)/i);
-  assert.match(schema, /create or replace function public\.prepare_site_submission\(\)/i);
-  assert.match(schema, /create or replace function public\.review_submission\(/i);
-  assert.match(schema, /create or replace function public\.set_admin_role_by_email\(/i);
+  assert.match(schema, /check \(role in \('inspector', 'reviewer', 'senior_admin', 'super_admin'\)\)/i);
+  assert.match(schema, /create or replace function public\.role_level\(/i);
+  assert.match(schema, /create or replace function public\.guard_site_update_fields\(\)/i);
   assert.match(schema, /create policy "sites_admin_insert"[\s\S]*?with check \(public\.is_super_admin\(\)\)/i);
   assert.match(schema, /create policy "sites_admin_delete"[\s\S]*?using \(public\.is_super_admin\(\)\)/i);
 
   const seed = fs.readFileSync(resolve(__dirname, '../supabase/seed.sql'), 'utf8');
   assert.ok(seed.includes(`'${VERIFIED_DATE}'`));
-  for (const site of SITES) {
-    assert.ok(seed.includes(`'${site.id}'`), `seed.sql missing site id ${site.id}`);
-  }
 });

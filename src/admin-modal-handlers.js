@@ -1,5 +1,5 @@
 import { SITES as BUILTIN_SITES } from './data.js';
-import { normalizeSiteInput, slugifySiteId, validateSiteInput } from './model.js';
+import { getRequiredReviewerLabel, normalizeSiteInput, slugifySiteId, validateSiteInput } from './model.js';
 import {
   createSiteDirect,
   updateSiteDirect,
@@ -29,12 +29,15 @@ function syncDraftFromForm(state) {
   draft.inviteReward = form.querySelector('#field-invite-reward')?.value ?? '';
   draft.submitterNote = form.querySelector('#field-submitter-note')?.value ?? draft.submitterNote ?? '';
 
-  const linkRows = [...form.querySelectorAll('[data-link-index]')];
-  draft.links = linkRows.map((row) => ({
-    label: row.querySelector('[data-link-field="label"]')?.value ?? '',
-    url: row.querySelector('[data-link-field="url"]')?.value ?? '',
-    channel: row.querySelector('[data-link-field="channel"]')?.value ?? 'web',
-  }));
+  const canEditLinks = state.modal.mode !== 'edit' || Boolean(state.modal.canEditLinks);
+  if (canEditLinks) {
+    const linkRows = [...form.querySelectorAll('[data-link-index]')];
+    draft.links = linkRows.map((row) => ({
+      label: row.querySelector('[data-link-field="label"]')?.value ?? '',
+      url: row.querySelector('[data-link-field="url"]')?.value ?? '',
+      channel: row.querySelector('[data-link-field="channel"]')?.value ?? 'web',
+    }));
+  }
 }
 
 export function bindSiteModalEvents(ctx) {
@@ -101,6 +104,7 @@ export function bindSiteModalEvents(ctx) {
 
   form.querySelectorAll('[data-remove-link]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (btn.disabled) return;
       syncDraftFromForm(state);
       const idx = Number(btn.dataset.removeLink);
       if (state.modal.draft.links.length > 1) {
@@ -145,13 +149,18 @@ export function bindSiteModalEvents(ctx) {
       if (state.modal.mode === 'submit-approval') {
         await submitSiteSubmission(normalized, state.modal.draft.submitterNote);
         state.modal = null;
-        await loadSubmissionsData(false);
-        state.activeTab = 'reviews';
-        state.reviewFilter = 'pending';
+        if (state.caps.canViewReviews) {
+          await loadSubmissionsData(false);
+          state.activeTab = 'reviews';
+          state.reviewFilter = 'pending';
+        }
         render();
-        showToast(`已提交「${normalized.name}」至超级管理员审核队列`);
+        showToast(`已提交「${normalized.name}」，等待 ${getRequiredReviewerLabel(state.role)} 审核`);
       } else if (state.modal.mode === 'edit') {
-        await updateSiteDirect(normalized, state.modal.draft.sortOrder);
+        await updateSiteDirect(normalized, {
+          allowEditLinks: state.caps.canEditSiteLinks,
+          sortOrder: state.modal.draft.sortOrder,
+        });
         state.modal = null;
         await loadSitesData(false);
         showToast(`已更新站点「${normalized.name}」`);

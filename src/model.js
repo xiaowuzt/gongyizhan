@@ -2,11 +2,31 @@ export const VALID_STATUSES = ['active', 'paused'];
 export const VALID_CATEGORIES = ['api', 'image'];
 export const VALID_CHANNELS = ['web', 'telegram'];
 
+export const ADMIN_ROLES = ['inspector', 'reviewer', 'senior_admin', 'super_admin'];
+
+export const ROLE_LEVELS = {
+  anon: 0,
+  user: 1,
+  inspector: 10,
+  reviewer: 20,
+  senior_admin: 30,
+  super_admin: 100,
+};
+
 export const ROLE_LABELS = {
-  super_admin: '超级管理员',
-  admin: '管理员',
+  super_admin: 'L4 超级管理员',
+  senior_admin: 'L3 高级管理员',
+  reviewer: 'L2 审核员',
+  inspector: 'L1 巡检员',
   user: '注册用户',
   anon: '访客',
+};
+
+export const ROLE_DESCRIPTIONS = {
+  inspector: '可切换拉闸状态、更新签到/备注等文本信息；不可改邀请链接、不可审核或增删站',
+  reviewer: '含 L1 权限，可审核用户投稿；提交新站需 L3/L4 审核；不可改邀请链接、不可删站',
+  senior_admin: '含 L2 权限，可改邀请链接/排序/核查日期、审核 L1/L2 提交、管理 L1/L2；新站需 L4 审核；不可删站',
+  super_admin: '全权限：直接上架、删除站点、批量导入、终审全部投稿、管理全部管理员等级',
 };
 
 export const REVIEW_STATUS_LABELS = {
@@ -16,6 +36,75 @@ export const REVIEW_STATUS_LABELS = {
 };
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export function normalizeRole(role) {
+  if (role === 'admin') return 'reviewer';
+  if (Object.prototype.hasOwnProperty.call(ROLE_LEVELS, role)) return role;
+  return 'user';
+}
+
+export function getRoleLevel(role) {
+  return ROLE_LEVELS[normalizeRole(role)] ?? 0;
+}
+
+export function getRoleCapabilities(role) {
+  const normalized = normalizeRole(role);
+  const level = getRoleLevel(normalized);
+  return {
+    role: normalized,
+    level,
+    canAccessAdmin: level >= 10,
+    canEditSiteInfo: level >= 10,
+    canToggleSiteStatus: level >= 10,
+    canViewReviews: level >= 20,
+    canSubmitNewSite: level >= 20,
+    canEditSiteLinks: level >= 30,
+    canReorderSites: level >= 30,
+    canEditMeta: level >= 30,
+    canManageAdmins: level >= 30,
+    canDirectCreateSite: level >= 100,
+    canDeleteSite: level >= 100,
+    canBulkImport: level >= 100,
+  };
+}
+
+export function getRequiredReviewerLevel(submittedByRole) {
+  const r = normalizeRole(submittedByRole);
+  if (r === 'user') return 20;
+  if (r === 'inspector' || r === 'reviewer') return 30;
+  return 100;
+}
+
+export function getRequiredReviewerLabel(submittedByRole) {
+  const req = getRequiredReviewerLevel(submittedByRole);
+  if (req >= 100) return 'L4 超级管理员';
+  if (req >= 30) return 'L3 高级管理员 / L4 超级管理员';
+  return 'L2 审核员及以上';
+}
+
+export function canReviewerHandleSubmission(reviewerRole, submission, reviewerUid = null) {
+  if (!submission || submission.reviewStatus !== 'pending') return false;
+  const level = getRoleLevel(reviewerRole);
+  if (level < 20) return false;
+  const required = getRequiredReviewerLevel(submission.submittedByRole);
+  if (level < required) return false;
+  if (reviewerUid && submission.submittedBy === reviewerUid && level < 100) return false;
+  return true;
+}
+
+export function getAssignableRoles(callerRole) {
+  const level = getRoleLevel(callerRole);
+  if (level >= 100) return ['inspector', 'reviewer', 'senior_admin', 'super_admin'];
+  if (level >= 30) return ['inspector', 'reviewer'];
+  return [];
+}
+
+export function canManageTargetAdmin(callerRole, targetRole) {
+  const callerLevel = getRoleLevel(callerRole);
+  if (callerLevel < 30) return false;
+  if (callerLevel >= 100) return true;
+  return getRoleLevel(targetRole) < callerLevel;
+}
 
 export function isValidHttpUrl(value) {
   if (typeof value !== 'string' || !value.trim()) return false;
@@ -211,7 +300,7 @@ export function dbRowToSubmission(row) {
     submitterNote: row.submitter_note ?? '',
     submittedBy: row.submitted_by ?? null,
     submittedByEmail: row.submitted_by_email ?? '',
-    submittedByRole: row.submitted_by_role ?? 'user',
+    submittedByRole: normalizeRole(row.submitted_by_role ?? 'user'),
     reviewStatus: row.review_status ?? 'pending',
     reviewNote: row.review_note ?? '',
     reviewedBy: row.reviewed_by ?? null,
@@ -219,15 +308,4 @@ export function dbRowToSubmission(row) {
     reviewedAt: row.reviewed_at ?? null,
     createdAt: row.created_at ?? null,
   };
-}
-
-export function canReviewerHandleSubmission(reviewerRole, submission, reviewerUid = null) {
-  if (!submission || submission.reviewStatus !== 'pending') return false;
-  if (reviewerRole === 'super_admin') return true;
-  if (reviewerRole === 'admin') {
-    if (submission.submittedByRole !== 'user') return false;
-    if (reviewerUid && submission.submittedBy === reviewerUid) return false;
-    return true;
-  }
-  return false;
 }

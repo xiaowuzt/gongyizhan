@@ -2,6 +2,8 @@ import { createClient } from '@supabase/supabase-js';
 import {
   dbRowToSite,
   dbRowToSubmission,
+  getRoleCapabilities,
+  normalizeRole,
   normalizeSiteInput,
   siteToDbRow,
   submissionToDbRow,
@@ -59,17 +61,20 @@ export async function fetchPublicCatalog() {
 
 export async function getAuthSessionWithRole() {
   if (!isSupabaseConfigured || !supabase) {
-    return { configured: false, user: null, role: 'anon', isAdmin: false, isSuperAdmin: false, error: null };
+    const caps = getRoleCapabilities('anon');
+    return { configured: false, user: null, role: 'anon', caps, isAdmin: false, isSuperAdmin: false, error: null };
   }
 
   const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
   if (sessionError) {
-    return { configured: true, user: null, role: 'anon', isAdmin: false, isSuperAdmin: false, error: sessionError.message };
+    const caps = getRoleCapabilities('anon');
+    return { configured: true, user: null, role: 'anon', caps, isAdmin: false, isSuperAdmin: false, error: sessionError.message };
   }
 
   const user = sessionData?.session?.user ?? null;
   if (!user) {
-    return { configured: true, user: null, role: 'anon', isAdmin: false, isSuperAdmin: false, error: null };
+    const caps = getRoleCapabilities('anon');
+    return { configured: true, user: null, role: 'anon', caps, isAdmin: false, isSuperAdmin: false, error: null };
   }
 
   const { data: adminRow, error: adminError } = await supabase
@@ -79,16 +84,19 @@ export async function getAuthSessionWithRole() {
     .maybeSingle();
 
   if (adminError) {
-    return { configured: true, user, role: 'user', isAdmin: false, isSuperAdmin: false, error: adminError.message };
+    const caps = getRoleCapabilities('user');
+    return { configured: true, user, role: 'user', caps, isAdmin: false, isSuperAdmin: false, error: adminError.message };
   }
 
-  const role = adminRow?.role === 'super_admin' ? 'super_admin' : adminRow?.role === 'admin' ? 'admin' : 'user';
+  const role = adminRow?.role ? normalizeRole(adminRow.role) : 'user';
+  const caps = getRoleCapabilities(role);
   return {
     configured: true,
     user,
     role,
-    isAdmin: role === 'admin' || role === 'super_admin',
-    isSuperAdmin: role === 'super_admin',
+    caps,
+    isAdmin: caps.canAccessAdmin,
+    isSuperAdmin: caps.canDeleteSite,
     error: null,
   };
 }
@@ -101,9 +109,7 @@ export async function signInWithEmailPassword(email, password) {
     email: email.trim(),
     password,
   });
-  if (error) {
-    throw new Error(error.message);
-  }
+  if (error) throw new Error(error.message);
   return data;
 }
 
@@ -115,9 +121,7 @@ export async function signUpWithEmailPassword(email, password) {
     email: email.trim(),
     password,
   });
-  if (error) {
-    throw new Error(error.message);
-  }
+  if (error) throw new Error(error.message);
   return {
     user: data.user,
     session: data.session,
@@ -128,87 +132,57 @@ export async function signUpWithEmailPassword(email, password) {
 export async function signOutAccount() {
   const client = requireClient();
   const { error } = await client.auth.signOut();
-  if (error) {
-    throw new Error(error.message);
-  }
+  if (error) throw new Error(error.message);
 }
 
 export const signOutAdmin = signOutAccount;
 
-// Direct insert into public.sites (super_admin only via RLS)
+// Direct insert into public.sites (L4 super_admin only via RLS)
 export async function createSiteDirect(rawInput, sortOrder) {
   const client = requireClient();
   const normalized = normalizeSiteInput(rawInput);
   const validation = validateSiteInput(normalized);
-  if (!validation.ok) {
-    throw new Error(validation.errors[0]);
-  }
+  if (!validation.ok) throw new Error(validation.errors[0]);
 
   const row = siteToDbRow(normalized, sortOrder ?? normalized.sortOrder);
-  const { data, error } = await client
-    .from('sites')
-    .insert(row)
-    .select('*')
-    .single();
-
-  if (error) {
-    throw new Error(`新增站点失败：${error.message}`);
-  }
+  const { data, error } = await client.from('sites').insert(row).select('*').single();
+  if (error) throw new Error(`新增站点失败：${error.message}`);
   return dbRowToSite(data);
 }
 
-// Update existing site in public.sites (admin & super_admin via RLS)
-export async function updateSiteDirect(rawInput, sortOrder) {
+// Update existing site: omit links/sort_order when caller lacks link/order edit permission
+export async function updateSiteDirect(rawInput, { allowEditLinks = false, sortOrder } = {}) {
   const client = requireClient();
   const normalized = normalizeSiteInput(rawInput);
   const validation = validateSiteInput(normalized);
-  if (!validation.ok) {
-    throw new Error(validation.errors[0]);
-  }
+  if (!validation.ok) throw new Error(validation.errors[0]);
 
-  const { id, ...fields } = siteToDbRow(normalized, sortOrder ?? normalized.sortOrder);
-  const { data, error } = await client
-    .from('sites')
-    .update(fields)
-    .eq('id', id)
-    .select('*')
-    .single();
+  const row = siteToDbRow(normalized, sortOrder ?? normalized.sortOrder);
+  const { id, links, sort_order, ...safeFields } = row;
+  const payload = allowEditLinks ? { ...safeFields, links } : safeFields;
 
-  if (error) {
-    throw new Error(`更新站点失败：${error.message}`);
-  }
+  const { data, error } = await client.from('sites').update(payload).eq('id', id).select('*').single();
+  if (error) throw new Error(`更新站点失败：${error.message}`);
   return dbRowToSite(data);
 }
 
 export async function updateSiteStatus(id, status) {
   const client = requireClient();
-  const { data, error } = await client
-    .from('sites')
-    .update({ status })
-    .eq('id', id)
-    .select('*')
-    .single();
-
-  if (error) {
-    throw new Error(`切换状态失败：${error.message}`);
-  }
+  const { data, error } = await client.from('sites').update({ status }).eq('id', id).select('*').single();
+  if (error) throw new Error(`切换状态失败：${error.message}`);
   return dbRowToSite(data);
 }
 
 export async function deleteSite(id) {
   const client = requireClient();
   const { error } = await client.from('sites').delete().eq('id', id);
-  if (error) {
-    throw new Error(`删除站点失败：${error.message}`);
-  }
+  if (error) throw new Error(`删除站点失败：${error.message}`);
 }
 
 export async function reorderSites(orderedIds) {
   const client = requireClient();
   const { error } = await client.rpc('reorder_sites', { ordered_ids: orderedIds });
-  if (error) {
-    throw new Error(`调整顺序失败：${error.message}`);
-  }
+  if (error) throw new Error(`调整顺序失败：${error.message}`);
 }
 
 export async function saveSiteMeta(key, value) {
@@ -218,18 +192,13 @@ export async function saveSiteMeta(key, value) {
     .upsert({ key, value: String(value ?? '').trim() }, { onConflict: 'key' })
     .select('*')
     .single();
-
-  if (error) {
-    throw new Error(`保存配置失败：${error.message}`);
-  }
+  if (error) throw new Error(`保存配置失败：${error.message}`);
   return data;
 }
 
 export async function bulkUpsertSites(rawList) {
   const client = requireClient();
-  if (!Array.isArray(rawList) || rawList.length === 0) {
-    throw new Error('导入列表为空');
-  }
+  if (!Array.isArray(rawList) || rawList.length === 0) throw new Error('导入列表为空');
 
   const rows = rawList.map((raw, idx) => {
     const normalized = normalizeSiteInput(raw);
@@ -246,31 +215,19 @@ export async function bulkUpsertSites(rawList) {
     .select('*')
     .order('sort_order', { ascending: true });
 
-  if (error) {
-    throw new Error(`批量写入失败：${error.message}`);
-  }
+  if (error) throw new Error(`批量写入失败：${error.message}`);
   return (data || []).map(dbRowToSite);
 }
 
-// Submissions (user & admin -> review queue)
 export async function submitSiteSubmission(rawInput, submitterNote = '') {
   const client = requireClient();
   const normalized = normalizeSiteInput(rawInput);
   const validation = validateSiteInput(normalized);
-  if (!validation.ok) {
-    throw new Error(validation.errors[0]);
-  }
+  if (!validation.ok) throw new Error(validation.errors[0]);
 
   const row = submissionToDbRow(normalized, submitterNote);
-  const { data, error } = await client
-    .from('site_submissions')
-    .insert(row)
-    .select('*')
-    .single();
-
-  if (error) {
-    throw new Error(`提交投稿失败：${error.message}`);
-  }
+  const { data, error } = await client.from('site_submissions').insert(row).select('*').single();
+  if (error) throw new Error(`提交投稿失败：${error.message}`);
   return dbRowToSubmission(data);
 }
 
@@ -281,23 +238,14 @@ export async function fetchMySubmissions(userId) {
     .select('*')
     .eq('submitted_by', userId)
     .order('created_at', { ascending: false });
-
-  if (error) {
-    throw new Error(`加载我的投稿失败：${error.message}`);
-  }
+  if (error) throw new Error(`加载我的投稿失败：${error.message}`);
   return (data || []).map(dbRowToSubmission);
 }
 
 export async function withdrawSubmission(submissionId) {
   const client = requireClient();
-  const { error } = await client
-    .from('site_submissions')
-    .delete()
-    .eq('id', submissionId);
-
-  if (error) {
-    throw new Error(`撤回投稿失败：${error.message}`);
-  }
+  const { error } = await client.from('site_submissions').delete().eq('id', submissionId);
+  if (error) throw new Error(`撤回投稿失败：${error.message}`);
 }
 
 export async function fetchAllSubmissions() {
@@ -306,10 +254,7 @@ export async function fetchAllSubmissions() {
     .from('site_submissions')
     .select('*')
     .order('created_at', { ascending: false });
-
-  if (error) {
-    throw new Error(`加载投稿审核队列失败：${error.message}`);
-  }
+  if (error) throw new Error(`加载投稿审核队列失败：${error.message}`);
   return (data || []).map(dbRowToSubmission);
 }
 
@@ -321,21 +266,15 @@ export async function reviewSubmission({ submissionId, decision, reviewNote = ''
     p_review_note: reviewNote,
     p_site_id_override: siteIdOverride || null,
   });
-
-  if (error) {
-    throw new Error(error.message);
-  }
+  if (error) throw new Error(error.message);
   return data;
 }
 
-// Super-admin role management
 export async function fetchAdminUsers() {
   const client = requireClient();
   const { data, error } = await client.rpc('list_admin_users');
-  if (error) {
-    throw new Error(`加载管理员列表失败：${error.message}`);
-  }
-  return data || [];
+  if (error) throw new Error(`加载管理员列表失败：${error.message}`);
+  return (data || []).map((row) => ({ ...row, role: normalizeRole(row.role) }));
 }
 
 export async function setAdminRoleByEmail(email, role) {
@@ -344,9 +283,7 @@ export async function setAdminRoleByEmail(email, role) {
     target_email: email,
     target_role: role,
   });
-  if (error) {
-    throw new Error(error.message);
-  }
+  if (error) throw new Error(error.message);
   return data;
 }
 
@@ -355,7 +292,5 @@ export async function removeAdminUser(userId) {
   const { error } = await client.rpc('remove_admin_user', {
     target_user_id: userId,
   });
-  if (error) {
-    throw new Error(error.message);
-  }
+  if (error) throw new Error(error.message);
 }

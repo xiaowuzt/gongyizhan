@@ -26,7 +26,17 @@ import {
   Lock,
   UserPlus,
 } from 'lucide';
-import { canReviewerHandleSubmission, REVIEW_STATUS_LABELS, ROLE_LABELS } from './model.js';
+import {
+  ADMIN_ROLES,
+  canManageTargetAdmin,
+  canReviewerHandleSubmission,
+  getAssignableRoles,
+  getRequiredReviewerLabel,
+  normalizeRole,
+  REVIEW_STATUS_LABELS,
+  ROLE_DESCRIPTIONS,
+  ROLE_LABELS,
+} from './model.js';
 
 export function iconSvg(iconDef, size = 15, strokeWidth = 2, className = '') {
   const attrs = { width: size, height: size, 'stroke-width': strokeWidth, 'aria-hidden': 'true' };
@@ -56,6 +66,21 @@ export function formatTime(iso) {
   } catch {
     return iso;
   }
+}
+
+export function renderRolePill(role) {
+  const r = normalizeRole(role);
+  const cls =
+    r === 'super_admin'
+      ? 'pill-super'
+      : r === 'senior_admin'
+        ? 'pill-senior'
+        : r === 'reviewer'
+          ? 'pill-reviewer'
+          : r === 'inspector'
+            ? 'pill-inspector'
+            : 'pill-user-role';
+  return `<span class="pill ${cls}">${escapeHtml(ROLE_LABELS[r] || r)}</span>`;
 }
 
 export function renderAuthTopbar(subtitle = '管理后台') {
@@ -112,7 +137,7 @@ export function renderLoginView({ email, error, submitting }) {
             <span class="brand-mark">${iconSvg(ShieldCheck, 18, 2.2)}</span>
             <div>
               <h2 class="auth-title">管理员登录</h2>
-              <p class="auth-sub">支持超级管理员与普通管理员邮箱密码登录</p>
+              <p class="auth-sub">支持 L1 巡检员至 L4 超级管理员登录</p>
             </div>
           </div>
           ${error ? `<div class="alert alert-danger" role="alert">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
@@ -139,7 +164,7 @@ export function renderLoginView({ email, error, submitting }) {
 export function renderUnauthorizedView({ user, error }) {
   const email = user?.email || '';
   const userId = user?.id || '';
-  const grantSql = `insert into public.admin_users (user_id, email, role)\nvalues ('${userId}', '${email.replace(/'/g, "''")}', 'admin')\non conflict (user_id) do update set role = excluded.role;`;
+  const grantSql = `insert into public.admin_users (user_id, email, role)\nvalues ('${userId}', '${email.replace(/'/g, "''")}', 'reviewer')\non conflict (user_id) do update set role = excluded.role;`;
 
   return `
     <div class="admin-auth-wrap">
@@ -156,7 +181,7 @@ export function renderUnauthorizedView({ user, error }) {
           ${error ? `<div class="alert alert-danger">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
           <div class="alert alert-info">
             ${iconSvg(Database, 15, 2)}
-            <div>普通注册用户可前往 <a href="./submit.html" style="text-decoration: underline; font-weight: 600;">投稿页面</a> 提交公益站。若需授予管理员权限，请由超级管理员在后台「管理员分级」中添加此邮箱，或在 Supabase SQL Editor 执行下方语句。</div>
+            <div>普通注册用户可前往 <a href="./submit.html" style="text-decoration: underline; font-weight: 600;">投稿页面</a> 提交公益站。若需授予管理员权限，请由 L3/L4 管理员在后台「管理员分级」中任命，或在 SQL Editor 执行下方语句。</div>
           </div>
           <pre class="code-block" id="grant-sql-text">${escapeHtml(grantSql)}</pre>
           <div style="display: flex; gap: 10px; flex-wrap: wrap;">
@@ -180,15 +205,15 @@ function renderSiteBadges(site) {
   return badges.join('');
 }
 
-export function renderAdminTable({ sites, totalCount, canReorder, isSuperAdmin, busyId }) {
+export function renderAdminTable({ sites, totalCount, canReorder, caps, busyId }) {
   if (totalCount === 0) {
     return `
       <div class="empty-state">
         <div>${iconSvg(Database, 26, 1.8)}</div>
         <p>数据库里还没有已上架的站点</p>
         <div style="display: inline-flex; gap: 10px; flex-wrap: wrap; justify-content: center;">
-          ${isSuperAdmin ? `<button type="button" class="btn btn-primary" id="seed-builtin-btn">${iconSvg(Upload, 14, 2)}<span>导入内置 12 个初始站点</span></button>` : ''}
-          <button type="button" class="btn" id="empty-add-site-btn">${iconSvg(Plus, 14, 2)}<span>${isSuperAdmin ? '直接新增站点' : '提交新公益站审核'}</span></button>
+          ${caps.canBulkImport ? `<button type="button" class="btn btn-primary" id="seed-builtin-btn">${iconSvg(Upload, 14, 2)}<span>导入内置 12 个初始站点</span></button>` : ''}
+          ${caps.canDirectCreateSite || caps.canSubmitNewSite ? `<button type="button" class="btn" id="empty-add-site-btn">${iconSvg(Plus, 14, 2)}<span>${caps.canDirectCreateSite ? '直接新增站点' : '提交新公益站审核'}</span></button>` : ''}
         </div>
       </div>
     `;
@@ -206,7 +231,7 @@ export function renderAdminTable({ sites, totalCount, canReorder, isSuperAdmin, 
       return `
         <tr>
           ${
-            isSuperAdmin
+            caps.canReorderSites
               ? `
             <td style="width: 96px;">
               <div class="order-controls">
@@ -234,13 +259,13 @@ export function renderAdminTable({ sites, totalCount, canReorder, isSuperAdmin, 
               ${firstLink ? `<a href="${escapeHtml(firstLink.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(firstLink.url)}">${iconSvg(ExternalLink, 13, 2)}</a>` : ''}
             </div>
           </td>
-          <td style="width: ${isSuperAdmin ? '186px' : '148px'};">
+          <td style="width: ${caps.canDeleteSite ? '186px' : '148px'};">
             <div class="row-actions">
               <button type="button" class="btn" style="height: 30px; padding: 0 9px; font-size: 12px;" data-action="toggle-status" data-id="${escapeHtml(site.id)}" title="${isPaused ? '恢复为可用' : '标记为拉闸中'}" ${isBusy ? 'disabled' : ''}>
                 ${iconSvg(Power, 13, 2)}<span>${isPaused ? '恢复可用' : '拉闸'}</span>
               </button>
-              <button type="button" class="btn btn-icon-sm" data-action="edit" data-id="${escapeHtml(site.id)}" title="编辑站点" aria-label="编辑 ${escapeHtml(site.name)}" ${isBusy ? 'disabled' : ''}>${iconSvg(Pencil, 14, 2)}</button>
-              ${isSuperAdmin ? `<button type="button" class="btn btn-icon-sm btn-danger-ghost" data-action="delete" data-id="${escapeHtml(site.id)}" title="删除站点" aria-label="删除 ${escapeHtml(site.name)}" ${isBusy ? 'disabled' : ''}>${iconSvg(Trash2, 14, 2)}</button>` : ''}
+              <button type="button" class="btn btn-icon-sm" data-action="edit" data-id="${escapeHtml(site.id)}" title="${caps.canEditSiteLinks ? '编辑站点' : '编辑站点信息（邀请链接已锁定）'}" aria-label="编辑 ${escapeHtml(site.name)}" ${isBusy ? 'disabled' : ''}>${iconSvg(Pencil, 14, 2)}</button>
+              ${caps.canDeleteSite ? `<button type="button" class="btn btn-icon-sm btn-danger-ghost" data-action="delete" data-id="${escapeHtml(site.id)}" title="删除站点" aria-label="删除 ${escapeHtml(site.name)}" ${isBusy ? 'disabled' : ''}>${iconSvg(Trash2, 14, 2)}</button>` : ''}
             </div>
           </td>
         </tr>
@@ -253,7 +278,7 @@ export function renderAdminTable({ sites, totalCount, canReorder, isSuperAdmin, 
       <table class="admin-table">
         <thead>
           <tr>
-            ${isSuperAdmin ? '<th>排序</th>' : ''}
+            ${caps.canReorderSites ? '<th>排序</th>' : ''}
             <th>站点</th><th>每日签到</th><th>并发限制</th><th>链接</th><th>操作</th>
           </tr>
         </thead>
@@ -274,8 +299,10 @@ export function renderSubmissionsList({ submissions, reviewerRole, reviewerUid, 
   const cards = submissions
     .map((sub) => {
       const isPending = sub.reviewStatus === 'pending';
-      const isAdminSub = sub.submittedByRole === 'admin';
+      const subRole = normalizeRole(sub.submittedByRole);
+      const isElevated = subRole !== 'user';
       const canReview = canReviewerHandleSubmission(reviewerRole, sub, reviewerUid);
+      const requiredLabel = getRequiredReviewerLabel(subRole);
 
       const statusBadge =
         sub.reviewStatus === 'approved'
@@ -283,13 +310,6 @@ export function renderSubmissionsList({ submissions, reviewerRole, reviewerUid, 
           : sub.reviewStatus === 'rejected'
             ? `<span class="pill pill-rejected">${iconSvg(XCircle, 11, 2.2)}${REVIEW_STATUS_LABELS.rejected}</span>`
             : `<span class="pill pill-pending">${iconSvg(Clock, 11, 2.2)}${REVIEW_STATUS_LABELS.pending}</span>`;
-
-      const submitterRoleBadge =
-        sub.submittedByRole === 'admin'
-          ? `<span class="pill pill-admin-role">管理员提交 · 需超管审核</span>`
-          : sub.submittedByRole === 'super_admin'
-            ? `<span class="pill pill-super">超管提交</span>`
-            : `<span class="pill pill-user-role">用户投稿</span>`;
 
       const linksHtml = (sub.links || [])
         .map((l) => `<a class="link-url" href="${escapeHtml(l.url)}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; gap: 4px; margin-right: 12px;">${iconSvg(ExternalLink, 12, 2)}<span>${escapeHtml(l.label)}: ${escapeHtml(l.url)}</span></a>`)
@@ -300,7 +320,7 @@ export function renderSubmissionsList({ submissions, reviewerRole, reviewerUid, 
         if (canReview) {
           footHtml = `
             <div class="submission-foot">
-              <span style="font-size: 12px; color: var(--text-muted);">审核通过后将立即上架到前台首页</span>
+              <span style="font-size: 12px; color: var(--text-muted);">审核要求：${escapeHtml(requiredLabel)} · 通过后立即上架</span>
               <div class="row-actions">
                 <button type="button" class="btn btn-danger-ghost" style="height: 30px; font-size: 12px;" data-review-action="reject" data-sub-id="${escapeHtml(sub.submissionId)}">${iconSvg(XCircle, 13, 2)}<span>拒绝</span></button>
                 <button type="button" class="btn btn-primary" style="height: 30px; font-size: 12px;" data-review-action="approve" data-sub-id="${escapeHtml(sub.submissionId)}">${iconSvg(CheckCircle2, 13, 2)}<span>通过并上架</span></button>
@@ -308,18 +328,22 @@ export function renderSubmissionsList({ submissions, reviewerRole, reviewerUid, 
             </div>
           `;
         } else {
-          footHtml = `<div class="submission-foot"><span class="lock-note">${iconSvg(Lock, 12, 2.2)}<span>${isAdminSub ? '管理员提交的公益站需由超级管理员审核' : '无法审核自己提交的公益站'}</span></span></div>`;
+          const reason =
+            sub.submittedBy === reviewerUid
+              ? '不能审核自己提交的公益站，请等待上级审核'
+              : `需由 ${requiredLabel} 审核`;
+          footHtml = `<div class="submission-foot"><span class="lock-note">${iconSvg(Lock, 12, 2.2)}<span>${escapeHtml(reason)}</span></span></div>`;
         }
       }
 
       return `
-        <article class="submission-card ${isAdminSub ? 'is-admin-submitted' : ''}">
+        <article class="submission-card ${isElevated ? 'is-admin-submitted' : ''}">
           <div class="submission-head">
             <div>
               <div class="card-title-row">
                 <h3 class="card-title">${escapeHtml(sub.name)}</h3>
                 ${statusBadge}
-                ${submitterRoleBadge}
+                ${renderRolePill(subRole)}
                 ${sub.category === 'image' ? `<span class="pill pill-image">${iconSvg(Sparkles, 11, 2.2)}生图</span>` : ''}
               </div>
               ${sub.subtitle ? `<p class="card-subtitle">${escapeHtml(sub.subtitle)}</p>` : ''}
@@ -352,28 +376,67 @@ export function renderSubmissionsList({ submissions, reviewerRole, reviewerUid, 
   return `<div class="submission-list">${cards}</div>`;
 }
 
-export function renderAdminUsersSection({ admins, currentUserId, loading, error, addEmail, addRole, submitting, busyUserId }) {
+export function renderAdminUsersSection({ admins, callerRole, currentUserId, loading, error, addEmail, addRole, submitting, busyUserId }) {
   const superCount = admins.filter((a) => a.role === 'super_admin').length;
+  const assignable = getAssignableRoles(callerRole);
+  const selectedAddRole = assignable.includes(addRole) ? addRole : assignable[0] || 'inspector';
+
+  const legendHtml = ADMIN_ROLES.map(
+    (r) => `
+      <div class="role-legend-item">
+        <div>${renderRolePill(r)}</div>
+        <p class="role-legend-desc">${escapeHtml(ROLE_DESCRIPTIONS[r])}</p>
+      </div>
+    `
+  ).join('');
+
   const rows = admins
     .map((a) => {
+      const targetRole = normalizeRole(a.role);
       const isSelf = a.user_id === currentUserId;
-      const isSuper = a.role === 'super_admin';
-      const isLastSuper = isSuper && superCount <= 1;
+      const isLastSuper = targetRole === 'super_admin' && superCount <= 1;
+      const canManage = canManageTargetAdmin(callerRole, targetRole);
       const isBusy = busyUserId === a.user_id;
+
+      let controlsHtml = `<span class="lock-note">${iconSvg(Lock, 12, 2.2)}<span>同级或更高级</span></span>`;
+      if (canManage) {
+        const roleOptions = assignable
+          .map((r) => `<option value="${r}" ${r === targetRole ? 'selected' : ''}>${escapeHtml(ROLE_LABELS[r])}</option>`)
+          .join('');
+        controlsHtml = `
+          <div class="row-actions">
+            <select
+              class="select"
+              style="height: 30px; min-height: 30px; width: 142px; padding: 0 8px; font-size: 12px;"
+              data-role-select="${escapeHtml(a.user_id)}"
+              data-email="${escapeHtml(a.email)}"
+              data-current-role="${escapeHtml(targetRole)}"
+              aria-label="调整 ${escapeHtml(a.email)} 角色"
+              ${isLastSuper || isBusy || !a.email ? 'disabled' : ''}
+            >${roleOptions}</select>
+            <button
+              type="button"
+              class="btn btn-icon-sm btn-danger-ghost"
+              data-role-action="remove-admin"
+              data-user-id="${escapeHtml(a.user_id)}"
+              data-email="${escapeHtml(a.email)}"
+              title="${isLastSuper ? '系统至少保留一位 L4 超级管理员' : '移除管理员权限'}"
+              aria-label="移除 ${escapeHtml(a.email)} 管理员权限"
+              ${isLastSuper || isBusy ? 'disabled' : ''}
+            >${iconSvg(Trash2, 14, 2)}</button>
+          </div>
+        `;
+      }
+
       return `
         <tr>
           <td>
             <div class="table-site-name"><span>${escapeHtml(a.email || '(未记录邮箱)')}</span>${isSelf ? '<span class="pill pill-user-role">当前账号</span>' : ''}</div>
             <div class="admin-site-id">${escapeHtml(a.user_id)}</div>
           </td>
-          <td><span class="pill ${isSuper ? 'pill-super' : 'pill-admin-role'}">${escapeHtml(ROLE_LABELS[a.role] || a.role)}</span></td>
+          <td>${renderRolePill(targetRole)}</td>
           <td style="font-size: 12px; color: var(--text-muted);">${escapeHtml(formatTime(a.created_at))}</td>
-          <td style="width: 210px;">
-            <div class="row-actions">
-              <button type="button" class="btn" style="height: 30px; font-size: 12px;" data-role-action="switch-role" data-email="${escapeHtml(a.email)}" data-next-role="${isSuper ? 'admin' : 'super_admin'}" data-user-id="${escapeHtml(a.user_id)}" title="${isLastSuper ? '系统至少保留一位超级管理员' : isSuper ? '降级为普通管理员' : '升级为超级管理员'}" ${isLastSuper || isBusy || !a.email ? 'disabled' : ''}><span>${isSuper ? '降为管理员' : '升为超管'}</span></button>
-              <button type="button" class="btn btn-icon-sm btn-danger-ghost" data-role-action="remove-admin" data-user-id="${escapeHtml(a.user_id)}" data-email="${escapeHtml(a.email)}" title="${isLastSuper ? '不能移除最后一位超级管理员' : '移除管理员权限'}" aria-label="移除 ${escapeHtml(a.email)} 管理员权限" ${isLastSuper || isBusy ? 'disabled' : ''}>${iconSvg(Trash2, 14, 2)}</button>
-            </div>
-          </td>
+          <td style="width: 220px;">${controlsHtml}</td>
         </tr>
       `;
     })
@@ -381,26 +444,29 @@ export function renderAdminUsersSection({ admins, currentUserId, loading, error,
 
   return `
     ${error ? `<div class="alert alert-danger">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
+    <div class="role-legend-grid">${legendHtml}</div>
+
     <div style="background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; margin-bottom: 16px;">
       <div style="font-size: 14px; font-weight: 700; margin-bottom: 10px; display: flex; align-items: center; gap: 8px;">
-        ${iconSvg(UserPlus, 15, 2)}<span>添加或调整管理员角色</span>
+        ${iconSvg(UserPlus, 15, 2)}<span>任命或调整管理员等级</span>
       </div>
       <form id="add-admin-form" class="inline-add-admin">
         <input type="email" id="add-admin-email" class="input" style="max-width: 280px;" required placeholder="已注册用户的邮箱" value="${escapeHtml(addEmail)}" />
-        <select id="add-admin-role" class="select" style="width: 150px;" aria-label="角色">
-          <option value="admin" ${addRole === 'admin' ? 'selected' : ''}>普通管理员</option>
-          <option value="super_admin" ${addRole === 'super_admin' ? 'selected' : ''}>超级管理员</option>
+        <select id="add-admin-role" class="select" style="width: 170px;" aria-label="角色等级">
+          ${assignable.map((r) => `<option value="${r}" ${r === selectedAddRole ? 'selected' : ''}>${escapeHtml(ROLE_LABELS[r])}</option>`).join('')}
         </select>
         <button type="submit" class="btn btn-primary" ${submitting ? 'disabled' : ''}>
           ${submitting ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Check, 14, 2)}<span>${submitting ? '保存中...' : '保存权限'}</span>
         </button>
       </form>
-      <p style="margin: 8px 0 0; font-size: 12px; color: var(--text-muted);">对方需先在投稿页注册账号；普通管理员可审核用户投稿和编辑已有站点，但不能删除站点，新增站点需经超管审核。</p>
+      <p style="margin: 8px 0 0; font-size: 12px; color: var(--text-muted);">
+        对方需先在投稿页注册账号；当前你的身份（${escapeHtml(ROLE_LABELS[callerRole])}）可任命：${escapeHtml(assignable.map((r) => ROLE_LABELS[r]).join('、'))}。
+      </p>
     </div>
     ${
       loading && admins.length === 0
         ? `<div class="empty-state"><div>${iconSvg(Loader2, 24, 2, 'spin')}</div><p>加载管理员列表中...</p></div>`
-        : `<div class="admin-table-wrap"><table class="admin-table" style="min-width: 660px;"><thead><tr><th>账号</th><th>角色等级</th><th>授权时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : `<div class="admin-table-wrap"><table class="admin-table" style="min-width: 680px;"><thead><tr><th>账号</th><th>角色等级</th><th>授权时间</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`
     }
   `;
 }

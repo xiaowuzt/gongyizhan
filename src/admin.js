@@ -22,7 +22,7 @@ import {
   Lock,
 } from 'lucide';
 import { SITES as BUILTIN_SITES, VERIFIED_DATE as BUILTIN_DATE } from './data.js';
-import { ROLE_LABELS } from './model.js';
+import { getRoleCapabilities, ROLE_LABELS } from './model.js';
 import {
   isSupabaseConfigured,
   fetchPublicCatalog,
@@ -41,6 +41,7 @@ import {
 import {
   iconSvg,
   escapeHtml,
+  renderRolePill,
   renderNotConfiguredView,
   renderLoginView,
   renderUnauthorizedView,
@@ -66,13 +67,14 @@ const state = {
   configured: isSupabaseConfigured,
   user: null,
   role: 'anon',
+  caps: getRoleCapabilities('anon'),
   isAdmin: false,
   isSuperAdmin: false,
   authError: null,
   loginEmail: '',
   loginSubmitting: false,
 
-  activeTab: 'reviews',
+  activeTab: 'sites',
 
   loadingSites: false,
   sitesError: null,
@@ -92,7 +94,7 @@ const state = {
   adminsError: null,
   admins: [],
   addAdminEmail: '',
-  addAdminRole: 'admin',
+  addAdminRole: 'inspector',
   addingAdmin: false,
   busyAdminUid: null,
 
@@ -198,7 +200,11 @@ function renderModalRoot() {
 
   const ctx = getModalCtx();
   if (state.modal.type === 'site') {
-    modalRoot.innerHTML = renderSiteModal(state.modal);
+    modalRoot.innerHTML = renderSiteModal({
+      ...state.modal,
+      canEditLinks: state.caps.canEditSiteLinks,
+      callerRole: state.role,
+    });
     bindSiteModalEvents(ctx);
   } else if (state.modal.type === 'review') {
     modalRoot.innerHTML = renderReviewModal(state.modal);
@@ -213,6 +219,7 @@ function renderModalRoot() {
 }
 
 function renderSitesTabBody() {
+  const caps = state.caps;
   const counts = {
     all: state.sites.length,
     active: state.sites.filter((s) => s.status === 'active').length,
@@ -229,47 +236,51 @@ function renderSitesTabBody() {
   ];
 
   const filtered = getFilteredSites();
-  const canReorder = state.isSuperAdmin && state.siteFilter === 'all' && state.siteQuery.trim() === '';
+  const canReorder = caps.canReorderSites && state.siteFilter === 'all' && state.siteQuery.trim() === '';
 
-  const metaBand = state.isSuperAdmin
+  const dateControls = caps.canEditMeta
     ? `
-      <section class="meta-band" aria-label="全局核查日期与数据操作">
-        <div class="container meta-band-row">
-          <div class="meta-date-group">
-            <label class="meta-date-label" for="meta-verified-date">${iconSvg(CalendarCheck2, 14, 2)} 核查日期</label>
-            <input type="date" id="meta-verified-date" class="meta-date-input" value="${escapeHtml(state.verifiedDate)}" />
-            <button type="button" class="btn" id="set-today-btn" style="height: 34px; padding: 0 10px;">今天</button>
-            <button type="button" class="btn" id="save-date-btn" ${state.savingDate ? 'disabled' : ''}>
-              ${state.savingDate ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Save, 14, 2)}<span>保存日期</span>
-            </button>
-          </div>
-          <div class="meta-actions">
-            <button type="button" class="btn" id="refresh-data-btn" ${state.loadingSites ? 'disabled' : ''}>${iconSvg(RefreshCw, 14, 2, state.loadingSites ? 'spin' : '')}<span>刷新</span></button>
-            <button type="button" class="btn" id="export-json-btn">${iconSvg(Download, 14, 2)}<span>导出</span></button>
-            <button type="button" class="btn" id="open-import-btn">${iconSvg(Upload, 14, 2)}<span>导入</span></button>
-            <button type="button" class="btn btn-primary" id="open-add-site-btn">${iconSvg(Plus, 14, 2.2)}<span>新增站点</span></button>
-          </div>
-        </div>
-      </section>
+      <label class="meta-date-label" for="meta-verified-date">${iconSvg(CalendarCheck2, 14, 2)} 核查日期</label>
+      <input type="date" id="meta-verified-date" class="meta-date-input" value="${escapeHtml(state.verifiedDate)}" />
+      <button type="button" class="btn" id="set-today-btn" style="height: 34px; padding: 0 10px;">今天</button>
+      <button type="button" class="btn" id="save-date-btn" ${state.savingDate ? 'disabled' : ''}>
+        ${state.savingDate ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Save, 14, 2)}<span>保存日期</span>
+      </button>
     `
     : `
-      <section class="meta-band" aria-label="管理员站点操作">
-        <div class="container meta-band-row">
-          <div class="meta-date-group">
-            <span class="meta-date-label">${iconSvg(CalendarCheck2, 14, 2)} 核查日期：<code>${escapeHtml(state.verifiedDate)}</code></span>
-            <span class="lock-note">${iconSvg(Lock, 12, 2.2)}<span>普通管理员无删除权限；新增公益站需超管审核</span></span>
-          </div>
-          <div class="meta-actions">
-            <button type="button" class="btn" id="refresh-data-btn" ${state.loadingSites ? 'disabled' : ''}>${iconSvg(RefreshCw, 14, 2, state.loadingSites ? 'spin' : '')}<span>刷新</span></button>
-            <button type="button" class="btn" id="export-json-btn">${iconSvg(Download, 14, 2)}<span>导出</span></button>
-            <button type="button" class="btn btn-primary" id="open-add-site-btn">${iconSvg(Send, 14, 2)}<span>提交新公益站</span></button>
-          </div>
-        </div>
-      </section>
+      <span class="meta-date-label">${iconSvg(CalendarCheck2, 14, 2)} 核查日期：<code>${escapeHtml(state.verifiedDate)}</code></span>
+      <span class="lock-note">${iconSvg(Lock, 12, 2.2)}<span>${state.role === 'inspector' ? 'L1 巡检员：可切拉闸与改站点信息，邀请链接已锁定' : 'L2 审核员：邀请链接已锁定，无删除权限'}</span></span>
     `;
 
+  const addActionBtn = caps.canDirectCreateSite
+    ? `<button type="button" class="btn btn-primary" id="open-add-site-btn">${iconSvg(Plus, 14, 2.2)}<span>新增站点</span></button>`
+    : caps.canSubmitNewSite
+      ? `<button type="button" class="btn btn-primary" id="open-add-site-btn">${iconSvg(Send, 14, 2)}<span>提交新公益站</span></button>`
+      : '';
+
+  const roleSummaryHint = caps.canDeleteSite
+    ? canReorder
+      ? '可点击上下箭头调整前台顺序'
+      : '清除筛选/搜索后可调序'
+    : caps.canReorderSites
+      ? canReorder
+        ? 'L3 可调序与改链接，新增需超管审核，无删站权限'
+        : '清除筛选/搜索后可调序'
+      : '仅支持修改站点信息与切换拉闸状态（邀请链接受保护）';
+
   return `
-    ${metaBand}
+    <section class="meta-band" aria-label="全局核查日期与数据操作">
+      <div class="container meta-band-row">
+        <div class="meta-date-group">${dateControls}</div>
+        <div class="meta-actions">
+          <button type="button" class="btn" id="refresh-data-btn" ${state.loadingSites ? 'disabled' : ''}>${iconSvg(RefreshCw, 14, 2, state.loadingSites ? 'spin' : '')}<span>刷新</span></button>
+          <button type="button" class="btn" id="export-json-btn">${iconSvg(Download, 14, 2)}<span>导出</span></button>
+          ${caps.canBulkImport ? `<button type="button" class="btn" id="open-import-btn">${iconSvg(Upload, 14, 2)}<span>导入</span></button>` : ''}
+          ${addActionBtn}
+        </div>
+      </div>
+    </section>
+
     <section class="toolbar-band" aria-label="筛选与搜索">
       <div class="container toolbar-row">
         <div class="filter-tabs" role="group">
@@ -288,18 +299,19 @@ function renderSitesTabBody() {
         </div>
       </div>
     </section>
+
     <main class="main-content">
       <div class="container" id="admin-table-region">
         ${state.sitesError ? `<div class="alert alert-danger">${iconSvg(Database, 15, 2)}<span>${escapeHtml(state.sitesError)}</span></div>` : ''}
         <div class="results-meta">
           <span>显示 ${filtered.length} / ${state.sites.length} 个已上架站点</span>
-          <span>${state.isSuperAdmin ? (canReorder ? '可点击上下箭头调整前台顺序' : '清除筛选/搜索后可调序') : '仅支持编辑和切换拉闸状态'}</span>
+          <span>${escapeHtml(roleSummaryHint)}</span>
         </div>
         ${renderAdminTable({
           sites: filtered,
           totalCount: state.sites.length,
           canReorder,
-          isSuperAdmin: state.isSuperAdmin,
+          caps,
           busyId: state.busyId,
         })}
       </div>
@@ -308,6 +320,7 @@ function renderSitesTabBody() {
 }
 
 function renderReviewsTabBody() {
+  const caps = state.caps;
   const counts = {
     pending: state.submissions.filter((s) => s.reviewStatus === 'pending').length,
     approved: state.submissions.filter((s) => s.reviewStatus === 'approved').length,
@@ -336,10 +349,11 @@ function renderReviewsTabBody() {
           <button type="button" class="btn" id="refresh-reviews-btn" ${state.loadingSubmissions ? 'disabled' : ''}>
             ${iconSvg(RefreshCw, 14, 2, state.loadingSubmissions ? 'spin' : '')}<span>刷新队列</span>
           </button>
-          <button type="button" class="btn btn-primary" id="open-add-site-btn">
-            ${iconSvg(state.isSuperAdmin ? Plus : Send, 14, 2)}
-            <span>${state.isSuperAdmin ? '直接新增站点' : '提交新公益站'}</span>
-          </button>
+          ${
+            caps.canDirectCreateSite || caps.canSubmitNewSite
+              ? `<button type="button" class="btn btn-primary" id="open-add-site-btn">${iconSvg(caps.canDirectCreateSite ? Plus : Send, 14, 2)}<span>${caps.canDirectCreateSite ? '直接新增站点' : '提交新公益站'}</span></button>`
+              : ''
+          }
         </div>
       </div>
     </section>
@@ -363,6 +377,7 @@ function renderAdminsTabBody() {
       <div class="container" id="admin-users-region">
         ${renderAdminUsersSection({
           admins: state.admins,
+          callerRole: state.role,
           currentUserId: state.user?.id,
           loading: state.loadingAdmins,
           error: state.adminsError,
@@ -391,7 +406,7 @@ function render() {
         <main class="admin-auth-main">
           <section class="auth-panel" style="text-align: center; padding: 36px 24px;">
             <div>${iconSvg(Loader2, 24, 2, 'spin')}</div>
-            <p style="margin: 12px 0 0; color: var(--text-muted);">正在验证管理员会话与角色权限...</p>
+            <p style="margin: 12px 0 0; color: var(--text-muted);">正在验证管理员会话与角色等级...</p>
           </section>
         </main>
       </div>
@@ -410,7 +425,7 @@ function render() {
     return;
   }
 
-  if (!state.isAdmin) {
+  if (!state.caps.canAccessAdmin) {
     app.innerHTML = `${renderUnauthorizedView({
       user: state.user,
       error: state.authError,
@@ -419,9 +434,8 @@ function render() {
     return;
   }
 
-  if (state.activeTab === 'admins' && !state.isSuperAdmin) {
-    state.activeTab = 'reviews';
-  }
+  if (state.activeTab === 'reviews' && !state.caps.canViewReviews) state.activeTab = 'sites';
+  if (state.activeTab === 'admins' && !state.caps.canManageAdmins) state.activeTab = 'sites';
 
   const pendingReviewsCount = state.submissions.filter((s) => s.reviewStatus === 'pending').length;
 
@@ -432,7 +446,7 @@ function render() {
           <span class="brand-mark">${iconSvg(ShieldCheck, 18, 2.2)}</span>
           <div class="brand-title-group">
             <h1 class="brand-title">公益站管理后台</h1>
-            <span class="pill ${state.isSuperAdmin ? 'pill-super' : 'pill-admin-role'}">${escapeHtml(ROLE_LABELS[state.role] || state.role)}</span>
+            ${renderRolePill(state.role)}
           </div>
         </div>
         <div class="topbar-actions">
@@ -447,16 +461,22 @@ function render() {
     <section class="workspace-tabs-band">
       <div class="container">
         <div class="workspace-tabs" role="tablist">
-          <button type="button" class="workspace-tab ${state.activeTab === 'reviews' ? 'is-active' : ''}" data-workspace-tab="reviews">
-            ${iconSvg(ClipboardCheck, 15, 2)}<span>投稿审核</span>
-            <span class="tab-badge ${pendingReviewsCount > 0 ? 'is-pending' : ''}">${pendingReviewsCount}</span>
-          </button>
+          ${
+            state.caps.canViewReviews
+              ? `
+            <button type="button" class="workspace-tab ${state.activeTab === 'reviews' ? 'is-active' : ''}" data-workspace-tab="reviews">
+              ${iconSvg(ClipboardCheck, 15, 2)}<span>投稿审核</span>
+              <span class="tab-badge ${pendingReviewsCount > 0 ? 'is-pending' : ''}">${pendingReviewsCount}</span>
+            </button>
+          `
+              : ''
+          }
           <button type="button" class="workspace-tab ${state.activeTab === 'sites' ? 'is-active' : ''}" data-workspace-tab="sites">
             ${iconSvg(LayoutList, 15, 2)}<span>站点管理</span>
             <span class="tab-badge">${state.sites.length}</span>
           </button>
           ${
-            state.isSuperAdmin
+            state.caps.canManageAdmins
               ? `
             <button type="button" class="workspace-tab ${state.activeTab === 'admins' ? 'is-active' : ''}" data-workspace-tab="admins">
               ${iconSvg(Users, 15, 2)}<span>管理员分级</span>
@@ -514,6 +534,7 @@ function bindUnauthorizedEvents() {
     await signOutAdmin();
     state.user = null;
     state.role = 'anon';
+    state.caps = getRoleCapabilities('anon');
     state.isAdmin = false;
     state.isSuperAdmin = false;
     state.authError = null;
@@ -522,9 +543,10 @@ function bindUnauthorizedEvents() {
 }
 
 function openAddSiteModal() {
+  if (!state.caps.canDirectCreateSite && !state.caps.canSubmitNewSite) return;
   state.modal = {
     type: 'site',
-    mode: state.isSuperAdmin ? 'create' : 'submit-approval',
+    mode: state.caps.canDirectCreateSite ? 'create' : 'submit-approval',
     draft: createEmptyDraft(),
     error: null,
     saving: false,
@@ -538,6 +560,7 @@ function bindWorkspaceEvents() {
       await signOutAdmin();
       state.user = null;
       state.role = 'anon';
+      state.caps = getRoleCapabilities('anon');
       state.isAdmin = false;
       state.isSuperAdmin = false;
       state.sites = [];
@@ -554,7 +577,7 @@ function bindWorkspaceEvents() {
     btn.addEventListener('click', () => {
       state.activeTab = btn.dataset.workspaceTab;
       render();
-      if (state.activeTab === 'admins' && state.isSuperAdmin) void loadAdminsData();
+      if (state.activeTab === 'admins' && state.caps.canManageAdmins) void loadAdminsData();
     });
   });
 
@@ -641,10 +664,10 @@ function bindWorkspaceEvents() {
     const region = document.getElementById('admin-table-region');
     if (region) {
       const filtered = getFilteredSites();
-      const canReorder = state.isSuperAdmin && state.siteFilter === 'all' && state.siteQuery.trim() === '';
+      const canReorder = state.caps.canReorderSites && state.siteFilter === 'all' && state.siteQuery.trim() === '';
       region.innerHTML = `
-        <div class="results-meta"><span>显示 ${filtered.length} / ${state.sites.length} 个已上架站点</span><span>${state.isSuperAdmin ? (canReorder ? '可点击上下箭头调整前台顺序' : '清除筛选/搜索后可调序') : '仅支持编辑和切换拉闸状态'}</span></div>
-        ${renderAdminTable({ sites: filtered, totalCount: state.sites.length, canReorder, isSuperAdmin: state.isSuperAdmin, busyId: state.busyId })}
+        <div class="results-meta"><span>显示 ${filtered.length} / ${state.sites.length} 个已上架站点</span></div>
+        ${renderAdminTable({ sites: filtered, totalCount: state.sites.length, canReorder, caps: state.caps, busyId: state.busyId })}
       `;
     }
   });
@@ -690,7 +713,7 @@ function bindWorkspaceEvents() {
         saving: false,
       };
       renderModalRoot();
-    } else if (action === 'delete' && state.isSuperAdmin) {
+    } else if (action === 'delete' && state.caps.canDeleteSite) {
       state.modal = { type: 'delete', site, deleting: false, error: null };
       renderModalRoot();
     } else if (action === 'toggle-status') {
@@ -707,7 +730,7 @@ function bindWorkspaceEvents() {
         state.busyId = null;
         render();
       }
-    } else if ((action === 'move-up' || action === 'move-down') && state.isSuperAdmin) {
+    } else if ((action === 'move-up' || action === 'move-down') && state.caps.canReorderSites) {
       const targetIdx = action === 'move-up' ? idx - 1 : idx + 1;
       if (targetIdx < 0 || targetIdx >= state.sites.length) return;
       const reordered = [...state.sites];
@@ -730,13 +753,13 @@ function bindWorkspaceEvents() {
   document.getElementById('add-admin-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     state.addAdminEmail = document.getElementById('add-admin-email')?.value?.trim() || '';
-    state.addAdminRole = document.getElementById('add-admin-role')?.value || 'admin';
+    state.addAdminRole = document.getElementById('add-admin-role')?.value || 'inspector';
     state.adminsError = null;
     state.addingAdmin = true;
     render();
     try {
       await setAdminRoleByEmail(state.addAdminEmail, state.addAdminRole);
-      showToast(`已将 ${state.addAdminEmail} 设为${ROLE_LABELS[state.addAdminRole]}`);
+      showToast(`已将 ${state.addAdminEmail} 设为 ${ROLE_LABELS[state.addAdminRole]}`);
       state.addAdminEmail = '';
       await loadAdminsData();
     } catch (err) {
@@ -747,27 +770,43 @@ function bindWorkspaceEvents() {
     }
   });
 
-  document.getElementById('admin-users-region')?.addEventListener('click', async (e) => {
-    const btn = e.target.closest('[data-role-action]');
+  const adminsRegion = document.getElementById('admin-users-region');
+  adminsRegion?.addEventListener('change', async (e) => {
+    const sel = e.target.closest('[data-role-select]');
+    if (!sel || sel.disabled) return;
+    const uid = sel.dataset.roleSelect;
+    const email = sel.dataset.email;
+    const nextRole = sel.value;
+    if (nextRole === sel.dataset.currentRole) return;
+    state.busyAdminUid = uid;
+    state.adminsError = null;
+    render();
+    try {
+      await setAdminRoleByEmail(email, nextRole);
+      showToast(`已将 ${email} 调整为 ${ROLE_LABELS[nextRole]}`);
+      await loadAdminsData();
+    } catch (err) {
+      state.adminsError = err?.message || '调整角色失败';
+    } finally {
+      state.busyAdminUid = null;
+      render();
+    }
+  });
+
+  adminsRegion?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-role-action="remove-admin"]');
     if (!btn || btn.disabled) return;
-    const action = btn.dataset.roleAction;
     const uid = btn.dataset.userId;
     const email = btn.dataset.email;
     state.busyAdminUid = uid;
     state.adminsError = null;
     render();
     try {
-      if (action === 'switch-role') {
-        const nextRole = btn.dataset.nextRole;
-        await setAdminRoleByEmail(email, nextRole);
-        showToast(`已调整 ${email} 为${ROLE_LABELS[nextRole]}`);
-      } else if (action === 'remove-admin') {
-        await removeAdminUser(uid);
-        showToast(`已移除 ${email || uid} 的管理员权限`);
-      }
+      await removeAdminUser(uid);
+      showToast(`已移除 ${email || uid} 的管理员权限`);
       await loadAdminsData();
     } catch (err) {
-      state.adminsError = err?.message || '操作失败';
+      state.adminsError = err?.message || '移除失败';
     } finally {
       state.busyAdminUid = null;
       render();
@@ -793,6 +832,7 @@ async function loadSitesData(notify = false) {
 }
 
 async function loadSubmissionsData(notify = false) {
+  if (!state.caps.canViewReviews) return;
   state.loadingSubmissions = true;
   state.submissionsError = null;
   render();
@@ -808,7 +848,7 @@ async function loadSubmissionsData(notify = false) {
 }
 
 async function loadAdminsData() {
-  if (!state.isSuperAdmin) return;
+  if (!state.caps.canManageAdmins) return;
   state.loadingAdmins = true;
   state.adminsError = null;
   render();
@@ -831,20 +871,21 @@ async function refreshAuthAndData() {
   state.configured = session.configured;
   state.user = session.user;
   state.role = session.role;
+  state.caps = session.caps;
   state.isAdmin = session.isAdmin;
   state.isSuperAdmin = session.isSuperAdmin;
   state.authError = session.error;
   state.authLoading = false;
   state.loginSubmitting = false;
 
-  if (state.configured && state.user && state.isAdmin) {
+  if (state.configured && state.user && state.caps.canAccessAdmin) {
     render();
     await Promise.all([
       loadSitesData(false),
-      loadSubmissionsData(false),
-      state.isSuperAdmin ? loadAdminsData() : Promise.resolve(),
+      state.caps.canViewReviews ? loadSubmissionsData(false) : Promise.resolve(),
+      state.caps.canManageAdmins ? loadAdminsData() : Promise.resolve(),
     ]);
-    const hasPending = state.submissions.some((s) => s.reviewStatus === 'pending');
+    const hasPending = state.caps.canViewReviews && state.submissions.some((s) => s.reviewStatus === 'pending');
     state.activeTab = hasPending ? 'reviews' : 'sites';
     render();
   } else {

@@ -23,6 +23,7 @@ import {
 import {
   ROLE_LABELS,
   REVIEW_STATUS_LABELS,
+  getRequiredReviewerLabel,
   normalizeSiteInput,
   slugifySiteId,
   validateSiteInput,
@@ -37,7 +38,7 @@ import {
   fetchMySubmissions,
   withdrawSubmission,
 } from './supabase.js';
-import { iconSvg, escapeHtml } from './admin-ui.js';
+import { iconSvg, escapeHtml, renderRolePill } from './admin-ui.js';
 
 function createInitialDraft() {
   return {
@@ -112,9 +113,7 @@ function formatTime(iso) {
 }
 
 function renderRoleBadge(role) {
-  if (role === 'super_admin') return `<span class="pill pill-super">${ROLE_LABELS.super_admin}</span>`;
-  if (role === 'admin') return `<span class="pill pill-admin-role">${ROLE_LABELS.admin}</span>`;
-  return `<span class="pill pill-user-role">${ROLE_LABELS.user}</span>`;
+  return renderRolePill(role);
 }
 
 function renderReviewBadge(status) {
@@ -203,8 +202,8 @@ function renderSubmissionForm() {
   const links = d.links?.length ? d.links : [{ label: '邀请链接', url: '', channel: 'web' }];
 
   const roleNotice =
-    state.role === 'admin'
-      ? `<div class="alert alert-info">${iconSvg(ShieldCheck, 15, 2)}<span>当前为普通管理员身份：提交的新公益站需由超级管理员审核通过后才会显示到前台。</span></div>`
+    state.role !== 'user' && state.role !== 'super_admin'
+      ? `<div class="alert alert-info">${iconSvg(ShieldCheck, 15, 2)}<span>当前为 ${escapeHtml(ROLE_LABELS[state.role])} 身份：提交的新公益站需由 ${escapeHtml(getRequiredReviewerLabel(state.role))} 审核通过后才会显示到前台。</span></div>`
       : state.role === 'super_admin'
         ? `<div class="alert alert-info">${iconSvg(ShieldCheck, 15, 2)}<span>当前为超级管理员身份：你也可以直接在 <a href="./admin.html" style="text-decoration: underline; font-weight: 600;">管理后台</a> 直接上架站点。</span></div>`
         : '';
@@ -386,7 +385,7 @@ function renderMySubmissions() {
               <div class="card-title-row">
                 <h3 class="card-title">${escapeHtml(sub.name)}</h3>
                 ${renderReviewBadge(sub.reviewStatus)}
-                ${sub.submittedByRole === 'admin' ? '<span class="pill pill-admin-role">需超管审核</span>' : ''}
+                ${sub.submittedByRole !== 'user' ? `<span class="pill pill-admin-role">需 ${escapeHtml(getRequiredReviewerLabel(sub.submittedByRole))} 审核</span>` : ''}
               </div>
               <div class="submission-meta">
                 <span>ID: <code>${escapeHtml(sub.siteId)}</code></span>
@@ -421,7 +420,7 @@ function renderMySubmissions() {
             isPending
               ? `
             <div class="submission-foot">
-              <span style="font-size: 12px; color: var(--text-muted);">${sub.submittedByRole === 'admin' ? '等待超级管理员审核通过后上架' : '等待管理员审核通过后上架'}</span>
+              <span style="font-size: 12px; color: var(--text-muted);">等待 ${escapeHtml(getRequiredReviewerLabel(sub.submittedByRole))} 审核通过后上架</span>
               <button type="button" class="btn btn-danger-ghost" style="height: 30px; font-size: 12px;" data-withdraw-id="${escapeHtml(sub.submissionId)}" ${isBusy ? 'disabled' : ''}>
                 ${iconSvg(Trash2, 13, 2)}<span>${isBusy ? '撤回中...' : '撤回投稿'}</span>
               </button>
@@ -746,7 +745,7 @@ function bindWorkspaceEvents() {
       state.submitting = false;
       state.activeTab = 'mine';
       await loadMySubmissions(false);
-      showToast(state.role === 'admin' ? '已提交至超级管理员审核队列' : '投稿成功，等待管理员审核');
+      showToast(`投稿成功，等待 ${getRequiredReviewerLabel(state.role)} 审核`);
     } catch (err) {
       state.submitting = false;
       state.formError = err?.message || '提交失败';
