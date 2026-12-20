@@ -17,20 +17,27 @@ import {
   Settings2,
   RefreshCw,
   PlusCircle,
+  Tag,
+  Cpu,
+  ChevronRight,
 } from 'lucide';
 import { SITES as FALLBACK_SITES, VERIFIED_DATE as FALLBACK_DATE } from './data.js';
 import { fetchPublicCatalog, isSupabaseConfigured } from './supabase.js';
+import { renderDetailModal as mountDetailModal } from './detail-modal.js';
 
 const state = {
-  sites: FALLBACK_SITES,
+  sites: FALLBACK_SITES.map((s) => ({ ...s, models: s.models || [], tags: s.tags || [] })),
   verifiedDate: FALLBACK_DATE,
   dataSource: isSupabaseConfigured ? 'loading' : 'local',
   loadError: null,
   view: 'cards',
   filter: 'all',
+  selectedTag: null,
   sort: 'default',
   query: '',
   copiedKey: null,
+  activeDetailId: null,
+  detailModelQuery: '',
 };
 
 let toastTimer = null;
@@ -82,15 +89,27 @@ async function copyText(text, key, toastMessage) {
     }
     state.copiedKey = key;
     renderContentOnly();
+    renderDetailModal();
     showToast(toastMessage);
     clearTimeout(copyResetTimer);
     copyResetTimer = setTimeout(() => {
       state.copiedKey = null;
       renderContentOnly();
+      renderDetailModal();
     }, 1800);
   } catch {
-    showToast('复制失败，请手动复制链接');
+    showToast('复制失败，请手动复制');
   }
+}
+
+function getAllTagCounts() {
+  const map = new Map();
+  for (const site of state.sites) {
+    for (const tag of site.tags || []) {
+      map.set(tag, (map.get(tag) || 0) + 1);
+    }
+  }
+  return [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
 }
 
 function getFilteredSites() {
@@ -101,6 +120,7 @@ function getFilteredSites() {
     if (state.filter === 'has-concurrency' && site.concurrencyValue === null) return false;
     if (state.filter === 'paused' && site.status !== 'paused') return false;
     if (state.filter === 'image' && site.category !== 'image') return false;
+    if (state.selectedTag && !(site.tags || []).includes(state.selectedTag)) return false;
 
     if (!q) return true;
     const haystack = [
@@ -110,6 +130,8 @@ function getFilteredSites() {
       site.dailyCheckin,
       site.inviteReward,
       site.concurrency,
+      ...(site.tags || []),
+      ...(site.models || []),
       ...(site.links || []).map((l) => `${l.label} ${l.url}`),
     ]
       .join(' ')
@@ -157,9 +179,23 @@ function renderBadges(site) {
   return badges.join('');
 }
 
+function renderCompactTags(tags, limit = 4) {
+  if (!Array.isArray(tags) || tags.length === 0) return '';
+  const visible = tags.slice(0, limit);
+  const more = tags.length - visible.length;
+  return `
+    <div class="tag-list-inline">
+      ${visible.map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`).join('')}
+      ${more > 0 ? `<span class="tag-pill tag-pill-more">+${more}</span>` : ''}
+    </div>
+  `;
+}
+
 function renderCard(site) {
   const isPaused = site.status === 'paused';
   const links = site.links || [];
+  const tags = site.tags || [];
+  const models = site.models || [];
   const showLinkLabel = links.length > 1 || (links[0] && links[0].label !== '邀请链接');
 
   const linksHtml = links
@@ -201,8 +237,10 @@ function renderCard(site) {
     })
     .join('');
 
+  const detailCueText = models.length > 0 ? `${models.length} 个模型 · 详情` : '查看详情';
+
   return `
-    <article class="site-card ${isPaused ? 'is-paused' : ''}">
+    <article class="site-card is-clickable ${isPaused ? 'is-paused' : ''}" data-open-detail="${escapeHtml(site.id)}" tabindex="0" role="button" aria-label="查看 ${escapeHtml(site.name)} 详细信息">
       <div class="card-head">
         <div class="card-title-wrap">
           <div class="card-title-row">
@@ -230,6 +268,15 @@ function renderCard(site) {
           <dt class="spec-label">并发限制</dt>
           <dd class="spec-value ${site.concurrency.startsWith('未标明') ? 'is-muted' : ''}">${escapeHtml(site.concurrency)}</dd>
         </dl>
+
+        <div class="card-tags-models">
+          ${renderCompactTags(tags, 4)}
+          <span class="card-detail-cue">
+            ${models.length > 0 ? iconSvg(Cpu, 13, 2) : ''}
+            <span>${escapeHtml(detailCueText)}</span>
+            ${iconSvg(ChevronRight, 13, 2)}
+          </span>
+        </div>
       </div>
 
       <div class="card-footer">
@@ -243,6 +290,8 @@ function renderTable(sites) {
   const rows = sites
     .map((site) => {
       const links = site.links || [];
+      const models = site.models || [];
+      const tags = site.tags || [];
       const linksHtml = links
         .map((link, idx) => {
           const copyKey = `tbl-${site.id}-${idx}`;
@@ -280,17 +329,23 @@ function renderTable(sites) {
 
       return `
         <tr>
-          <td style="min-width: 140px;">
+          <td style="min-width: 155px;">
             <div class="table-site-name">
-              <span>${escapeHtml(site.name)}</span>
+              <button type="button" class="table-site-btn" data-open-detail="${escapeHtml(site.id)}">${escapeHtml(site.name)}</button>
               ${renderBadges(site)}
             </div>
             ${site.subtitle && site.category !== 'image' ? `<div class="table-site-note${site.status === 'paused' ? ' is-warning' : ''}">${escapeHtml(site.subtitle)}</div>` : ''}
+            ${tags.length > 0 ? `<div style="margin-top: 6px;">${renderCompactTags(tags, 3)}</div>` : ''}
           </td>
-          <td style="min-width: 150px;" class="${site.hasCheckin ? 'spec-value is-strong' : 'spec-value is-muted'}">${escapeHtml(site.dailyCheckin)}</td>
-          <td style="min-width: 170px;">${escapeHtml(site.signupBonus)}</td>
-          <td style="min-width: 210px;">${escapeHtml(site.inviteReward)}</td>
-          <td style="min-width: 100px;">${escapeHtml(site.concurrency)}</td>
+          <td style="min-width: 145px;" class="${site.hasCheckin ? 'spec-value is-strong' : 'spec-value is-muted'}">${escapeHtml(site.dailyCheckin)}</td>
+          <td style="min-width: 160px;">${escapeHtml(site.signupBonus)}</td>
+          <td style="min-width: 190px;">${escapeHtml(site.inviteReward)}</td>
+          <td style="min-width: 90px;">
+            <button type="button" class="btn" style="height: 26px; padding: 0 8px; font-size: 12px;" data-open-detail="${escapeHtml(site.id)}">
+              ${iconSvg(Cpu, 12, 2)}<span>${models.length > 0 ? `${models.length} 个` : '详情'}</span>
+            </button>
+          </td>
+          <td style="min-width: 90px;">${escapeHtml(site.concurrency)}</td>
           <td style="min-width: 165px;">
             <div class="table-links">${linksHtml}</div>
           </td>
@@ -308,6 +363,7 @@ function renderTable(sites) {
             <th>每日签到</th>
             <th>注册送</th>
             <th>邀请奖励</th>
+            <th>支持模型</th>
             <th>并发限制</th>
             <th>邀请入口</th>
           </tr>
@@ -316,6 +372,37 @@ function renderTable(sites) {
       </table>
     </div>
   `;
+}
+
+function renderDetailModal() {
+  const site = state.activeDetailId ? state.sites.find((s) => s.id === state.activeDetailId) : null;
+  if (state.activeDetailId && !site) state.activeDetailId = null;
+
+  mountDetailModal({
+    mount: document.getElementById('detail-modal-root'),
+    site,
+    selectedTag: state.selectedTag,
+    detailModelQuery: state.detailModelQuery,
+    copiedKey: state.copiedKey,
+    iconSvg,
+    escapeHtml,
+    renderBadges,
+    onClose: () => {
+      state.activeDetailId = null;
+      state.detailModelQuery = '';
+      renderDetailModal();
+    },
+    onModelQueryChange: (q) => {
+      state.detailModelQuery = q;
+    },
+    onCopyText: copyText,
+    onPickTag: (tag) => {
+      state.selectedTag = state.selectedTag === tag ? null : tag;
+      state.activeDetailId = null;
+      state.detailModelQuery = '';
+      renderApp();
+    },
+  });
 }
 
 function renderContentOnly() {
@@ -350,15 +437,13 @@ function renderContentOnly() {
         </button>
       </div>
     `;
-    const resetBtn = document.getElementById('reset-filters-btn');
-    if (resetBtn) {
-      resetBtn.addEventListener('click', () => {
-        state.filter = 'all';
-        state.query = '';
-        state.sort = 'default';
-        renderApp();
-      });
-    }
+    document.getElementById('reset-filters-btn')?.addEventListener('click', () => {
+      state.filter = 'all';
+      state.selectedTag = null;
+      state.query = '';
+      state.sort = 'default';
+      renderApp();
+    });
     bindRetrySync();
     return;
   }
@@ -372,7 +457,7 @@ function renderContentOnly() {
 
   const metaHtml = `
     <div class="results-meta">
-      <span>显示 ${filtered.length} / ${state.sites.length} 个站点</span>
+      <span>显示 ${filtered.length} / ${state.sites.length} 个站点${state.selectedTag ? ` · 标签「${escapeHtml(state.selectedTag)}」` : ''}</span>
       ${syncLabel ? `<span class="sync-meta">${escapeHtml(syncLabel)}</span>` : ''}
     </div>
   `;
@@ -386,12 +471,9 @@ function renderContentOnly() {
 }
 
 function bindRetrySync() {
-  const retryBtn = document.getElementById('retry-sync-btn');
-  if (retryBtn) {
-    retryBtn.addEventListener('click', () => {
-      void loadRemoteCatalog();
-    });
-  }
+  document.getElementById('retry-sync-btn')?.addEventListener('click', () => {
+    void loadRemoteCatalog();
+  });
 }
 
 function renderApp() {
@@ -400,6 +482,7 @@ function renderApp() {
   const activeCount = state.sites.filter((s) => s.status === 'active').length;
   const checkinCount = counts.checkin;
   const totalLinks = state.sites.reduce((acc, s) => acc + (s.links || []).length, 0);
+  const tagCounts = getAllTagCounts();
 
   document.title = `公益站邀请链接清单 · ${state.verifiedDate} 核查`;
 
@@ -410,6 +493,26 @@ function renderApp() {
     { key: 'image', label: '生图', count: counts.image },
     { key: 'paused', label: '拉闸中', count: counts.paused },
   ];
+
+  const tagFilterHtml =
+    tagCounts.length > 0
+      ? `
+        <div class="tag-filter-row" role="group" aria-label="标签筛选">
+          <span class="tag-filter-label">${iconSvg(Tag, 12, 2)}<span>标签</span></span>
+          <button type="button" class="tag-chip-btn ${state.selectedTag === null ? 'is-active' : ''}" data-tag-filter="">全部</button>
+          ${tagCounts
+            .map(
+              ([tag, cnt]) => `
+              <button type="button" class="tag-chip-btn ${state.selectedTag === tag ? 'is-active' : ''}" data-tag-filter="${escapeHtml(tag)}">
+                <span>${escapeHtml(tag)}</span>
+                <span class="filter-count">${cnt}</span>
+              </button>
+            `
+            )
+            .join('')}
+        </div>
+      `
+      : '';
 
   app.innerHTML = `
     <header class="topbar">
@@ -459,29 +562,32 @@ function renderApp() {
     </section>
 
     <section class="toolbar-band" aria-label="筛选与排序">
-      <div class="container toolbar-row">
-        <div class="filter-tabs" role="group" aria-label="分类筛选">
-          ${filterDefs
-            .map(
-              (f) => `<button type="button" class="filter-tab ${state.filter === f.key ? 'is-active' : ''}" data-filter="${f.key}"><span>${f.label}</span><span class="filter-count">${f.count}</span></button>`
-            )
-            .join('')}
-        </div>
-
-        <div class="toolbar-controls">
-          <div class="search-box">
-            <span class="search-icon">${iconSvg(Search, 14, 2)}</span>
-            <input type="search" id="search-input" class="search-input" placeholder="搜索站点、签到或奖励..." value="${escapeHtml(state.query)}" aria-label="搜索站点" />
-            ${state.query ? `<button type="button" class="search-clear" id="search-clear" title="清除搜索" aria-label="清除搜索">${iconSvg(X, 13, 2)}</button>` : ''}
+      <div class="container">
+        <div class="toolbar-row">
+          <div class="filter-tabs" role="group" aria-label="分类筛选">
+            ${filterDefs
+              .map(
+                (f) => `<button type="button" class="filter-tab ${state.filter === f.key ? 'is-active' : ''}" data-filter="${f.key}"><span>${f.label}</span><span class="filter-count">${f.count}</span></button>`
+              )
+              .join('')}
           </div>
 
-          <select id="sort-select" class="sort-select" aria-label="排序方式">
-            <option value="default" ${state.sort === 'default' ? 'selected' : ''}>默认排序</option>
-            <option value="checkin" ${state.sort === 'checkin' ? 'selected' : ''}>每日签到优先</option>
-            <option value="concurrency" ${state.sort === 'concurrency' ? 'selected' : ''}>并发限制优先</option>
-            <option value="name" ${state.sort === 'name' ? 'selected' : ''}>按名称排序</option>
-          </select>
+          <div class="toolbar-controls">
+            <div class="search-box">
+              <span class="search-icon">${iconSvg(Search, 14, 2)}</span>
+              <input type="search" id="search-input" class="search-input" placeholder="搜索站点、标签或模型 ID..." value="${escapeHtml(state.query)}" aria-label="搜索站点" />
+              ${state.query ? `<button type="button" class="search-clear" id="search-clear" title="清除搜索" aria-label="清除搜索">${iconSvg(X, 13, 2)}</button>` : ''}
+            </div>
+
+            <select id="sort-select" class="sort-select" aria-label="排序方式">
+              <option value="default" ${state.sort === 'default' ? 'selected' : ''}>默认排序</option>
+              <option value="checkin" ${state.sort === 'checkin' ? 'selected' : ''}>每日签到优先</option>
+              <option value="concurrency" ${state.sort === 'concurrency' ? 'selected' : ''}>并发限制优先</option>
+              <option value="name" ${state.sort === 'name' ? 'selected' : ''}>按名称排序</option>
+            </select>
+          </div>
         </div>
+        ${tagFilterHtml}
       </div>
     </section>
 
@@ -496,11 +602,13 @@ function renderApp() {
       </div>
     </footer>
 
+    <div id="detail-modal-root"></div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   `;
 
   bindEvents();
   renderContentOnly();
+  renderDetailModal();
 }
 
 function bindEvents() {
@@ -521,6 +629,18 @@ function bindEvents() {
       state.filter = btn.dataset.filter;
       document.querySelectorAll('[data-filter]').forEach((b) => {
         b.classList.toggle('is-active', b.dataset.filter === state.filter);
+      });
+      renderContentOnly();
+    });
+  });
+
+  document.querySelectorAll('[data-tag-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const val = btn.dataset.tagFilter;
+      state.selectedTag = val ? (state.selectedTag === val ? null : val) : null;
+      document.querySelectorAll('[data-tag-filter]').forEach((b) => {
+        const active = (b.dataset.tagFilter === '' && state.selectedTag === null) || b.dataset.tagFilter === state.selectedTag;
+        b.classList.toggle('is-active', active);
       });
       renderContentOnly();
     });
@@ -554,48 +674,67 @@ function bindEvents() {
     });
   }
 
-  const clearBtn = document.getElementById('search-clear');
-  if (clearBtn && searchInput) {
-    clearBtn.addEventListener('click', () => {
-      state.query = '';
-      searchInput.value = '';
-      clearBtn.remove();
-      renderContentOnly();
-      searchInput.focus();
-    });
-  }
+  document.getElementById('search-clear')?.addEventListener('click', () => {
+    state.query = '';
+    if (searchInput) searchInput.value = '';
+    document.getElementById('search-clear')?.remove();
+    renderContentOnly();
+    searchInput?.focus();
+  });
 
-  const sortSelect = document.getElementById('sort-select');
-  if (sortSelect) {
-    sortSelect.addEventListener('change', (e) => {
-      state.sort = e.target.value;
-      renderContentOnly();
-    });
-  }
+  document.getElementById('sort-select')?.addEventListener('change', (e) => {
+    state.sort = e.target.value;
+    renderContentOnly();
+  });
 
-  const copyAllBtn = document.getElementById('copy-all-btn');
-  if (copyAllBtn) {
-    copyAllBtn.addEventListener('click', () => {
-      const filtered = getFilteredSites();
-      const lines = filtered.flatMap((site) =>
-        (site.links || []).map((l) => {
-          const suffix = site.links.length > 1 ? ` (${l.label})` : '';
-          return `${site.name}${suffix}: ${l.url}`;
-        })
-      );
-      copyText(lines.join('\n'), 'all', `已复制 ${lines.length} 条邀请链接`);
-    });
-  }
+  document.getElementById('copy-all-btn')?.addEventListener('click', () => {
+    const filtered = getFilteredSites();
+    const lines = filtered.flatMap((site) =>
+      (site.links || []).map((l) => {
+        const suffix = site.links.length > 1 ? ` (${l.label})` : '';
+        return `${site.name}${suffix}: ${l.url}`;
+      })
+    );
+    copyText(lines.join('\n'), 'all', `已复制 ${lines.length} 条邀请链接`);
+  });
 
   const resultsRegion = document.getElementById('results-region');
   if (resultsRegion) {
     resultsRegion.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-copy-url]');
-      if (!btn) return;
-      copyText(btn.dataset.copyUrl, btn.dataset.copyKey, `已复制 ${btn.dataset.copyLabel} 邀请链接`);
+      const copyBtn = e.target.closest('[data-copy-url]');
+      if (copyBtn) {
+        e.stopPropagation();
+        copyText(copyBtn.dataset.copyUrl, copyBtn.dataset.copyKey, `已复制 ${copyBtn.dataset.copyLabel} 邀请链接`);
+        return;
+      }
+      if (e.target.closest('a, button:not([data-open-detail])')) return;
+
+      const cardOrBtn = e.target.closest('[data-open-detail]');
+      if (!cardOrBtn) return;
+      state.activeDetailId = cardOrBtn.dataset.openDetail;
+      state.detailModelQuery = '';
+      renderDetailModal();
+    });
+
+    resultsRegion.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const card = e.target.closest('.site-card[data-open-detail]');
+      if (!card || e.target !== card) return;
+      e.preventDefault();
+      state.activeDetailId = card.dataset.openDetail;
+      state.detailModelQuery = '';
+      renderDetailModal();
     });
   }
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.activeDetailId) {
+    state.activeDetailId = null;
+    state.detailModelQuery = '';
+    renderDetailModal();
+  }
+});
 
 async function loadRemoteCatalog() {
   if (!isSupabaseConfigured) return;

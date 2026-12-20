@@ -142,6 +142,26 @@ export function normalizeLink(raw) {
   };
 }
 
+export function normalizeStringList(raw, { maxLength = 120, maxItems = 200 } = {}) {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\n,，;；]+/)
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const cleaned = String(item ?? '').trim().slice(0, maxLength);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 export function normalizeSiteInput(raw) {
   const hasCheckin = Boolean(raw?.hasCheckin ?? raw?.has_checkin ?? false);
   const rawScore = raw?.checkinScore ?? raw?.checkin_score ?? 0;
@@ -176,6 +196,8 @@ export function normalizeSiteInput(raw) {
       String(raw?.concurrency ?? '').trim() ||
       (parsedConcVal !== null && Number.isFinite(parsedConcVal) ? String(Math.trunc(parsedConcVal)) : '未标明'),
     links,
+    models: normalizeStringList(raw?.models ?? raw?.modelIds ?? raw?.model_ids ?? [], { maxLength: 120, maxItems: 300 }),
+    tags: normalizeStringList(raw?.tags ?? [], { maxLength: 32, maxItems: 30 }),
     sortOrder: Number.isFinite(Number(raw?.sortOrder ?? raw?.sort_order))
       ? Math.trunc(Number(raw?.sortOrder ?? raw?.sort_order))
       : 100,
@@ -235,6 +257,8 @@ export function dbRowToSite(row) {
     inviteReward: row.invite_reward ?? '未标明',
     concurrency: row.concurrency ?? '未标明',
     links: Array.isArray(row.links) ? row.links.map(normalizeLink) : [],
+    models: normalizeStringList(row.models, { maxLength: 120, maxItems: 300 }),
+    tags: normalizeStringList(row.tags, { maxLength: 32, maxItems: 30 }),
     sortOrder: Number(row.sort_order) || 100,
     updatedAt: row.updated_at ?? null,
   };
@@ -256,6 +280,8 @@ export function siteToDbRow(site, sortOrder) {
     invite_reward: site.inviteReward,
     concurrency: site.concurrency,
     links: site.links,
+    models: site.models || [],
+    tags: site.tags || [],
     sort_order: sortOrder ?? site.sortOrder ?? 100,
   };
 }
@@ -276,6 +302,8 @@ export function submissionToDbRow(site, submitterNote = '') {
     invite_reward: site.inviteReward,
     concurrency: site.concurrency,
     links: site.links,
+    models: site.models || [],
+    tags: site.tags || [],
     submitter_note: String(submitterNote ?? '').trim(),
   };
 }
@@ -297,6 +325,8 @@ export function dbRowToSubmission(row) {
     inviteReward: row.invite_reward ?? '未标明',
     concurrency: row.concurrency ?? '未标明',
     links: Array.isArray(row.links) ? row.links.map(normalizeLink) : [],
+    models: normalizeStringList(row.models, { maxLength: 120, maxItems: 300 }),
+    tags: normalizeStringList(row.tags, { maxLength: 32, maxItems: 30 }),
     submitterNote: row.submitter_note ?? '',
     submittedBy: row.submitted_by ?? null,
     submittedByEmail: row.submitted_by_email ?? '',
@@ -326,6 +356,8 @@ export const IMPORT_EXAMPLE_PAYLOAD = {
       dailyCheckin: '每日登录签到 +$100/天',
       inviteReward: '邀请人与好友各得 $50',
       concurrency: '10',
+      tags: ['高并发', '每日签到', 'Claude', 'GPT'],
+      models: ['claude-sonnet-4-5', 'gpt-5', 'gemini-2.5-pro', 'deepseek-r1'],
       links: [
         {
           label: '邀请链接',
@@ -353,6 +385,8 @@ export const IMPORT_EXAMPLE_PAYLOAD = {
       dailyCheckin: '+20 Credit/天',
       inviteReward: '双方各得 20 Credit',
       concurrency: '未标明',
+      tags: ['生图', '每日签到'],
+      models: ['gpt-image-1', 'flux-pro'],
       links: [
         {
           label: '邀请链接',

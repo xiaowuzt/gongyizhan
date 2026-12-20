@@ -20,6 +20,20 @@ export function renderSiteModal({ mode, draft, error, saving, canEditLinks = tru
   const isSubmitApproval = mode === 'submit-approval';
   const linksLocked = isEdit && !canEditLinks;
   const links = draft.links?.length ? draft.links : [{ label: '邀请链接', url: '', channel: 'web' }];
+  const tags = Array.isArray(draft.tags) ? draft.tags : [];
+  const models = Array.isArray(draft.models) ? draft.models : [];
+
+  const tagsChipsHtml = tags
+    .map(
+      (tag, idx) => `<span class="editable-chip"><span>${escapeHtml(tag)}</span><button type="button" class="editable-chip-remove" data-remove-tag="${idx}" title="移除标签" aria-label="移除标签 ${escapeHtml(tag)}">${iconSvg(X, 11, 2.2)}</button></span>`
+    )
+    .join('');
+
+  const modelsChipsHtml = models
+    .map(
+      (m, idx) => `<span class="editable-chip is-mono"><span>${escapeHtml(m)}</span><button type="button" class="editable-chip-remove" data-remove-model="${idx}" title="移除模型 ID" aria-label="移除模型 ${escapeHtml(m)}">${iconSvg(X, 11, 2.2)}</button></span>`
+    )
+    .join('');
 
   const requiredReviewer = getRequiredReviewerLabel(callerRole);
   const modalTitle = isEdit
@@ -139,6 +153,30 @@ export function renderSiteModal({ mode, draft, error, saving, canEditLinks = tru
             <div class="form-field">
               <label class="form-label" for="field-invite-reward">邀请奖励</label>
               <textarea class="textarea" id="field-invite-reward" name="inviteReward" placeholder="例如 邀请人与好友各 $50">${escapeHtml(draft.inviteReward)}</textarea>
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="field-tag-input">
+                <span>自定义标签（已添加 ${tags.length} 个）</span>
+                <span class="form-hint">回车或逗号分隔批量添加，如 高并发、Claude、稳定</span>
+              </label>
+              <div class="chip-editor-row">
+                <input class="input" id="field-tag-input" placeholder="输入标签后按回车或点添加..." value="${escapeHtml(draft.tagInput || '')}" />
+                <button type="button" class="btn" id="add-tag-btn" style="height: 36px;">${iconSvg(Plus, 13, 2)}<span>添加</span></button>
+              </div>
+              ${tags.length > 0 ? `<div class="chip-editor-list">${tagsChipsHtml}</div>` : ''}
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="field-model-input">
+                <span>支持模型 ID（已添加 ${models.length} 个，点击卡片详情可见）</span>
+                <span class="form-hint">支持粘贴逗号/换行分隔的多个模型 ID</span>
+              </label>
+              <div class="chip-editor-row">
+                <input class="input textarea-mono" id="field-model-input" placeholder="例如 claude-sonnet-4-5, gpt-5, gemini-2.5-pro" value="${escapeHtml(draft.modelInput || '')}" />
+                <button type="button" class="btn" id="add-model-btn" style="height: 36px;">${iconSvg(Plus, 13, 2)}<span>添加</span></button>
+              </div>
+              ${models.length > 0 ? `<div class="chip-editor-list">${modelsChipsHtml}</div>` : ''}
             </div>
 
             <div class="links-section">

@@ -19,12 +19,14 @@ import {
   RefreshCw,
   FilePlus2,
   ListChecks,
+  X,
 } from 'lucide';
 import {
   ROLE_LABELS,
   REVIEW_STATUS_LABELS,
   getRequiredReviewerLabel,
   normalizeSiteInput,
+  normalizeStringList,
   slugifySiteId,
   validateSiteInput,
 } from './model.js';
@@ -56,6 +58,10 @@ function createInitialDraft() {
     inviteReward: '',
     concurrency: '未标明',
     links: [{ label: '邀请链接', url: '', channel: 'web' }],
+    models: [],
+    tags: [],
+    tagInput: '',
+    modelInput: '',
     submitterNote: '',
     idTouched: false,
   };
@@ -200,6 +206,14 @@ function renderAuthScreen() {
 function renderSubmissionForm() {
   const d = state.draft;
   const links = d.links?.length ? d.links : [{ label: '邀请链接', url: '', channel: 'web' }];
+  const tags = Array.isArray(d.tags) ? d.tags : [];
+  const models = Array.isArray(d.models) ? d.models : [];
+  const tagChipsHtml = tags
+    .map((t, idx) => `<span class="editable-chip"><span>${escapeHtml(t)}</span><button type="button" class="editable-chip-remove" data-sub-remove-tag="${idx}" title="移除标签" aria-label="移除标签 ${escapeHtml(t)}">${iconSvg(X, 11, 2.2)}</button></span>`)
+    .join('');
+  const modelChipsHtml = models
+    .map((m, idx) => `<span class="editable-chip is-mono"><span>${escapeHtml(m)}</span><button type="button" class="editable-chip-remove" data-sub-remove-model="${idx}" title="移除模型 ID" aria-label="移除模型 ${escapeHtml(m)}">${iconSvg(X, 11, 2.2)}</button></span>`)
+    .join('');
 
   const roleNotice =
     state.role !== 'user' && state.role !== 'super_admin'
@@ -312,6 +326,30 @@ function renderSubmissionForm() {
           <textarea class="textarea" id="sub-invite-reward" placeholder="例如 邀请人与好友各得 $50">${escapeHtml(d.inviteReward)}</textarea>
         </div>
 
+        <div class="form-field">
+          <label class="form-label" for="sub-tag-input">
+            <span>标签（选填，已添加 ${tags.length} 个）</span>
+            <span class="form-hint">回车或逗号分隔批量添加，如 高并发、Claude、稳定</span>
+          </label>
+          <div class="chip-editor-row">
+            <input class="input" id="sub-tag-input" placeholder="输入标签后按回车或点添加..." value="${escapeHtml(d.tagInput || '')}" />
+            <button type="button" class="btn" id="sub-add-tag-btn" style="height: 36px;">${iconSvg(Plus, 13, 2)}<span>添加</span></button>
+          </div>
+          ${tags.length > 0 ? `<div class="chip-editor-list">${tagChipsHtml}</div>` : ''}
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="sub-model-input">
+            <span>支持模型 ID（选填，已添加 ${models.length} 个）</span>
+            <span class="form-hint">支持粘贴逗号/换行分隔的模型 ID，用户点击卡片可查看完整列表</span>
+          </label>
+          <div class="chip-editor-row">
+            <input class="input textarea-mono" id="sub-model-input" placeholder="例如 claude-sonnet-4-5, gpt-5, gemini-2.5-pro" value="${escapeHtml(d.modelInput || '')}" />
+            <button type="button" class="btn" id="sub-add-model-btn" style="height: 36px;">${iconSvg(Plus, 13, 2)}<span>添加</span></button>
+          </div>
+          ${models.length > 0 ? `<div class="chip-editor-list">${modelChipsHtml}</div>` : ''}
+        </div>
+
         <div class="links-section">
           <div class="links-section-head">
             <span class="form-label">邀请 / 注册链接 *</span>
@@ -406,6 +444,8 @@ function renderMySubmissions() {
               <dd class="spec-value">${escapeHtml(sub.inviteReward)}</dd>
               <dt class="spec-label">并发限制</dt>
               <dd class="spec-value">${escapeHtml(sub.concurrency)}</dd>
+              ${(sub.tags || []).length ? `<dt class="spec-label">标签</dt><dd class="spec-value"><div class="tag-list-inline">${sub.tags.map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`).join('')}</div></dd>` : ''}
+              ${(sub.models || []).length ? `<dt class="spec-label">支持模型</dt><dd class="spec-value">共 ${sub.models.length} 个：${escapeHtml(sub.models.slice(0, 8).join(', '))}${sub.models.length > 8 ? ' ...' : ''}</dd>` : ''}
               <dt class="spec-label">链接</dt>
               <dd class="spec-value">${linksHtml}</dd>
             </dl>
@@ -606,6 +646,8 @@ function syncDraftFromForm() {
   d.signupBonus = form.querySelector('#sub-signup-bonus')?.value ?? '';
   d.inviteReward = form.querySelector('#sub-invite-reward')?.value ?? '';
   d.submitterNote = form.querySelector('#sub-note')?.value ?? '';
+  d.tagInput = form.querySelector('#sub-tag-input')?.value ?? '';
+  d.modelInput = form.querySelector('#sub-model-input')?.value ?? '';
 
   const rows = [...form.querySelectorAll('[data-sub-link-idx]')];
   d.links = rows.map((row) => ({
@@ -697,6 +739,67 @@ function bindWorkspaceEvents() {
     render();
   });
 
+  const commitSubTags = () => {
+    syncDraftFromForm();
+    const extra = normalizeStringList(state.draft.tagInput || '', { maxLength: 32, maxItems: 30 });
+    if (extra.length > 0) {
+      state.draft.tags = normalizeStringList([...(state.draft.tags || []), ...extra], { maxLength: 32, maxItems: 30 });
+      state.draft.tagInput = '';
+    }
+  };
+  const commitSubModels = () => {
+    syncDraftFromForm();
+    const extra = normalizeStringList(state.draft.modelInput || '', { maxLength: 120, maxItems: 300 });
+    if (extra.length > 0) {
+      state.draft.models = normalizeStringList([...(state.draft.models || []), ...extra], { maxLength: 120, maxItems: 300 });
+      state.draft.modelInput = '';
+    }
+  };
+
+  form.querySelector('#sub-add-tag-btn')?.addEventListener('click', () => {
+    commitSubTags();
+    render();
+    document.getElementById('sub-tag-input')?.focus();
+  });
+  form.querySelector('#sub-tag-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitSubTags();
+      render();
+      document.getElementById('sub-tag-input')?.focus();
+    }
+  });
+  form.querySelectorAll('[data-sub-remove-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      syncDraftFromForm();
+      const idx = Number(btn.dataset.subRemoveTag);
+      state.draft.tags = (state.draft.tags || []).filter((_, i) => i !== idx);
+      render();
+    });
+  });
+
+  form.querySelector('#sub-add-model-btn')?.addEventListener('click', () => {
+    commitSubModels();
+    render();
+    document.getElementById('sub-model-input')?.focus();
+  });
+  form.querySelector('#sub-model-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitSubModels();
+      render();
+      document.getElementById('sub-model-input')?.focus();
+    }
+  });
+  form.querySelectorAll('[data-sub-remove-model]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      syncDraftFromForm();
+      const idx = Number(btn.dataset.subRemoveModel);
+      state.draft.models = (state.draft.models || []).filter((_, i) => i !== idx);
+      render();
+    });
+  });
+
   form.querySelector('#sub-add-link-btn')?.addEventListener('click', () => {
     syncDraftFromForm();
     state.draft.links.push({ label: '邀请链接', url: '', channel: 'web' });
@@ -726,7 +829,8 @@ function bindWorkspaceEvents() {
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    syncDraftFromForm();
+    commitSubTags();
+    commitSubModels();
     const normalized = normalizeSiteInput(state.draft);
     const check = validateSiteInput(normalized);
     if (!check.ok) {

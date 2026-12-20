@@ -34,6 +34,23 @@ create table if not exists public.sites (
   updated_at timestamptz not null default now()
 );
 
+alter table public.sites
+  add column if not exists models jsonb not null default '[]'::jsonb,
+  add column if not exists tags jsonb not null default '[]'::jsonb;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'sites_models_array_check' and conrelid = 'public.sites'::regclass
+  ) then
+    alter table public.sites add constraint sites_models_array_check check (jsonb_typeof(models) = 'array');
+  end if;
+  if not exists (
+    select 1 from pg_constraint where conname = 'sites_tags_array_check' and conrelid = 'public.sites'::regclass
+  ) then
+    alter table public.sites add constraint sites_tags_array_check check (jsonb_typeof(tags) = 'array');
+  end if;
+end $$;
 create index if not exists sites_sort_order_idx on public.sites (sort_order asc, created_at asc);
 
 create table if not exists public.admin_users (
@@ -104,6 +121,23 @@ alter table public.site_submissions
   add constraint site_submissions_submitted_by_role_check
   check (submitted_by_role in ('user', 'inspector', 'reviewer', 'senior_admin', 'super_admin'));
 
+alter table public.site_submissions
+  add column if not exists models jsonb not null default '[]'::jsonb,
+  add column if not exists tags jsonb not null default '[]'::jsonb;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'site_submissions_models_array_check' and conrelid = 'public.site_submissions'::regclass
+  ) then
+    alter table public.site_submissions add constraint site_submissions_models_array_check check (jsonb_typeof(models) = 'array');
+  end if;
+  if not exists (
+    select 1 from pg_constraint where conname = 'site_submissions_tags_array_check' and conrelid = 'public.site_submissions'::regclass
+  ) then
+    alter table public.site_submissions add constraint site_submissions_tags_array_check check (jsonb_typeof(tags) = 'array');
+  end if;
+end $$;
 create index if not exists site_submissions_status_idx on public.site_submissions (review_status, created_at desc);
 create index if not exists site_submissions_submitter_idx on public.site_submissions (submitted_by, created_at desc);
 
@@ -658,12 +692,13 @@ begin
     insert into public.sites (
       id, name, subtitle, status, category, has_checkin, checkin_score,
       checkin_highlight, concurrency_value, signup_bonus, daily_checkin,
-      invite_reward, concurrency, links, sort_order
+      invite_reward, concurrency, links, models, tags, sort_order
     ) values (
       final_site_id, sub.name, sub.subtitle, sub.status, sub.category,
       sub.has_checkin, sub.checkin_score, sub.checkin_highlight,
       sub.concurrency_value, sub.signup_bonus, sub.daily_checkin,
-      sub.invite_reward, sub.concurrency, sub.links, next_sort
+      sub.invite_reward, sub.concurrency, sub.links,
+      coalesce(sub.models, '[]'::jsonb), coalesce(sub.tags, '[]'::jsonb), next_sort
     );
 
     update public.site_submissions

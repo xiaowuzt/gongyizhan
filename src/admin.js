@@ -153,6 +153,10 @@ function createEmptyDraft() {
     inviteReward: '',
     concurrency: '未标明',
     links: [{ label: '邀请链接', url: '', channel: 'web' }],
+    models: [],
+    tags: [],
+    tagInput: '',
+    modelInput: '',
     submitterNote: '',
     idTouched: false,
   };
@@ -173,6 +177,8 @@ function getFilteredSites() {
       site.dailyCheckin,
       site.signupBonus,
       site.inviteReward,
+      ...(site.tags || []),
+      ...(site.models || []),
       ...(site.links || []).map((l) => `${l.label} ${l.url}`),
     ]
       .join(' ')
@@ -708,7 +714,15 @@ function bindWorkspaceEvents() {
       state.modal = {
         type: 'site',
         mode: 'edit',
-        draft: { ...site, links: (site.links || []).map((l) => ({ ...l })), idTouched: true },
+        draft: {
+          ...site,
+          links: (site.links || []).map((l) => ({ ...l })),
+          models: [...(site.models || [])],
+          tags: [...(site.tags || [])],
+          tagInput: '',
+          modelInput: '',
+          idTouched: true,
+        },
         error: null,
         saving: false,
       };

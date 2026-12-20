@@ -784,3 +784,53 @@
   color: var(--text-secondary);
   line-height: 1.5;
 }
+.chip-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chip-editor-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.editable-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-band);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.editable-chip.is-mono {
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  background: var(--bg-page);
+}
+
+.editable-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.editable-chip-remove:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}

@@ -1,5 +1,5 @@
 import { SITES as BUILTIN_SITES } from './data.js';
-import { getRequiredReviewerLabel, IMPORT_EXAMPLE_PAYLOAD, normalizeSiteInput, planImportBatch, slugifySiteId, validateSiteInput } from './model.js';
+import { getRequiredReviewerLabel, IMPORT_EXAMPLE_PAYLOAD, normalizeSiteInput, normalizeStringList, planImportBatch, slugifySiteId, validateSiteInput } from './model.js';
 import {
   createSiteDirect,
   updateSiteDirect,
@@ -28,6 +28,8 @@ function syncDraftFromForm(state) {
   draft.signupBonus = form.querySelector('#field-signup-bonus')?.value ?? '';
   draft.inviteReward = form.querySelector('#field-invite-reward')?.value ?? '';
   draft.submitterNote = form.querySelector('#field-submitter-note')?.value ?? draft.submitterNote ?? '';
+  draft.tagInput = form.querySelector('#field-tag-input')?.value ?? draft.tagInput ?? '';
+  draft.modelInput = form.querySelector('#field-model-input')?.value ?? draft.modelInput ?? '';
 
   const canEditLinks = state.modal.mode !== 'edit' || Boolean(state.modal.canEditLinks);
   if (canEditLinks) {
@@ -96,6 +98,72 @@ export function bindSiteModalEvents(ctx) {
     renderModalRoot();
   });
 
+  const commitTagInput = () => {
+    syncDraftFromForm(state);
+    const extra = normalizeStringList(state.modal.draft.tagInput || '', { maxLength: 32, maxItems: 30 });
+    if (extra.length > 0) {
+      state.modal.draft.tags = normalizeStringList([...(state.modal.draft.tags || []), ...extra], { maxLength: 32, maxItems: 30 });
+      state.modal.draft.tagInput = '';
+    }
+  };
+
+  const commitModelInput = () => {
+    syncDraftFromForm(state);
+    const extra = normalizeStringList(state.modal.draft.modelInput || '', { maxLength: 120, maxItems: 300 });
+    if (extra.length > 0) {
+      state.modal.draft.models = normalizeStringList([...(state.modal.draft.models || []), ...extra], { maxLength: 120, maxItems: 300 });
+      state.modal.draft.modelInput = '';
+    }
+  };
+
+  form.querySelector('#add-tag-btn')?.addEventListener('click', () => {
+    commitTagInput();
+    renderModalRoot();
+    document.getElementById('field-tag-input')?.focus();
+  });
+
+  form.querySelector('#field-tag-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitTagInput();
+      renderModalRoot();
+      document.getElementById('field-tag-input')?.focus();
+    }
+  });
+
+  form.querySelectorAll('[data-remove-tag]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      syncDraftFromForm(state);
+      const idx = Number(btn.dataset.removeTag);
+      state.modal.draft.tags = (state.modal.draft.tags || []).filter((_, i) => i !== idx);
+      renderModalRoot();
+    });
+  });
+
+  form.querySelector('#add-model-btn')?.addEventListener('click', () => {
+    commitModelInput();
+    renderModalRoot();
+    document.getElementById('field-model-input')?.focus();
+  });
+
+  form.querySelector('#field-model-input')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitModelInput();
+      renderModalRoot();
+      document.getElementById('field-model-input')?.focus();
+    }
+  });
+
+  form.querySelectorAll('[data-remove-model]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      syncDraftFromForm(state);
+      const idx = Number(btn.dataset.removeModel);
+      state.modal.draft.models = (state.modal.draft.models || []).filter((_, i) => i !== idx);
+      renderModalRoot();
+    });
+  });
+
   form.querySelector('#add-link-row-btn')?.addEventListener('click', () => {
     syncDraftFromForm(state);
     state.modal.draft.links.push({ label: '邀请链接', url: '', channel: 'web' });
@@ -126,7 +194,8 @@ export function bindSiteModalEvents(ctx) {
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    syncDraftFromForm(state);
+    commitTagInput();
+    commitModelInput();
     const normalized = normalizeSiteInput(state.modal.draft);
     const check = validateSiteInput(normalized);
     if (!check.ok) {

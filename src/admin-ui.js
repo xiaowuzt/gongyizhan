@@ -246,7 +246,8 @@ export function renderAdminTable({ sites, totalCount, canReorder, caps, busyId }
           <td style="min-width: 210px;">
             <div class="table-site-name"><span>${escapeHtml(site.name)}</span>${renderSiteBadges(site)}</div>
             ${site.subtitle ? `<div class="table-site-note${isPaused ? ' is-warning' : ''}">${escapeHtml(site.subtitle)}</div>` : ''}
-            <div class="admin-site-id">${escapeHtml(site.id)}</div>
+            <div class="admin-site-id">${escapeHtml(site.id)}${(site.models || []).length ? ` · ${site.models.length} 个模型` : ''}</div>
+            ${(site.tags || []).length ? `<div class="tag-list-inline" style="margin-top: 5px;">${site.tags.slice(0, 4).map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`).join('')}${site.tags.length > 4 ? `<span class="tag-pill tag-pill-more">+${site.tags.length - 4}</span>` : ''}</div>` : ''}
           </td>
           <td style="min-width: 170px;">
             <div class="${site.hasCheckin ? 'spec-value is-strong' : 'spec-value is-muted'}">${escapeHtml(site.checkinHighlight)}</div>
@@ -362,6 +363,8 @@ export function renderSubmissionsList({ submissions, reviewerRole, reviewerUid, 
               <dt class="spec-label">注册送</dt><dd class="spec-value">${escapeHtml(sub.signupBonus)}</dd>
               <dt class="spec-label">邀请奖励</dt><dd class="spec-value">${escapeHtml(sub.inviteReward)}</dd>
               <dt class="spec-label">并发限制</dt><dd class="spec-value">${escapeHtml(sub.concurrency)}</dd>
+              ${(sub.tags || []).length ? `<dt class="spec-label">标签</dt><dd class="spec-value"><div class="tag-list-inline">${sub.tags.map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`).join('')}</div></dd>` : ''}
+              ${(sub.models || []).length ? `<dt class="spec-label">支持模型</dt><dd class="spec-value">共 ${sub.models.length} 个：${escapeHtml(sub.models.slice(0, 8).join(', '))}${sub.models.length > 8 ? ` 等 ${sub.models.length} 个` : ''}</dd>` : ''}
               <dt class="spec-label">链接</dt><dd class="spec-value">${linksHtml}</dd>
             </dl>
             ${sub.submitterNote ? `<div class="review-note-box">提交人补充：${escapeHtml(sub.submitterNote)}</div>` : ''}

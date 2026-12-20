@@ -17,6 +17,7 @@ import {
   isValidHttpUrl,
   planImportBatch,
   normalizeSiteInput,
+  normalizeStringList,
   siteToDbRow,
   slugifySiteId,
   submissionToDbRow,
@@ -190,4 +191,28 @@ test('IMPORT_EXAMPLE_PAYLOAD validates cleanly with zero invalid entries', () =>
   assert.equal(plan.invalid.length, 0);
   assert.equal(plan.insertedCount, IMPORT_EXAMPLE_PAYLOAD.sites.length);
   assert.equal(deduplicateSiteLinks(IMPORT_EXAMPLE_PAYLOAD.sites[0].links).length, 2);
+});
+test('models and tags parse, deduplicate, and roundtrip through DB and submission mappers', () => {
+  assert.deepEqual(
+    normalizeStringList('claude-sonnet-4-5, gpt-5，CLAUDE-SONNET-4-5\ngemini-2.5-pro'),
+    ['claude-sonnet-4-5', 'gpt-5', 'gemini-2.5-pro']
+  );
+
+  const site = normalizeSiteInput({
+    id: 'mt-test',
+    name: '模型标签测试站',
+    tags: ['高并发', 'Claude', 'claude'],
+    models: 'gpt-5, claude-opus-4-1, gpt-5',
+    links: [{ label: '邀请链接', url: 'https://mt-test.example.com', channel: 'web' }],
+  });
+  assert.deepEqual(site.tags, ['高并发', 'Claude']);
+  assert.deepEqual(site.models, ['gpt-5', 'claude-opus-4-1']);
+
+  const restoredSite = dbRowToSite(siteToDbRow(site, 10));
+  assert.deepEqual(restoredSite.tags, ['高并发', 'Claude']);
+  assert.deepEqual(restoredSite.models, ['gpt-5', 'claude-opus-4-1']);
+
+  const restoredSub = dbRowToSubmission({ ...submissionToDbRow(site, 'note'), id: 'sub-mt' });
+  assert.deepEqual(restoredSub.tags, ['高并发', 'Claude']);
+  assert.deepEqual(restoredSub.models, ['gpt-5', 'claude-opus-4-1']);
 });
