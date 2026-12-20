@@ -65,16 +65,6 @@ export const SITES = [
         url: 'https://t.me/+_xDvKsQzKqtjZGE5',
         channel: 'telegram',
       },
-      {
-        label: '注册领额度',
-        url: 'https://api.keyruo.com',
-        channel: 'web',
-      },
-      {
-        label: 'TG群领兑换码',
-        url: 'https://t.me/keyruoapi6',
-        channel: 'telegram',
-      },
     ],
   },
   {
