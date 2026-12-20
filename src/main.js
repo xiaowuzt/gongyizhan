@@ -90,7 +90,7 @@ function getFilteredSites() {
 
   let list = SITES.filter((site) => {
     if (state.filter === 'checkin' && !site.hasCheckin) return false;
-    if (state.filter === 'high-concurrency' && (site.concurrencyValue === null || site.concurrencyValue < 5)) return false;
+    if (state.filter === 'has-concurrency' && site.concurrencyValue === null) return false;
     if (state.filter === 'paused' && site.status !== 'paused') return false;
     if (state.filter === 'image' && site.category !== 'image') return false;
 
@@ -127,7 +127,7 @@ function getFilterCounts() {
   return {
     all: SITES.length,
     checkin: SITES.filter((s) => s.hasCheckin).length,
-    'high-concurrency': SITES.filter((s) => s.concurrencyValue !== null && s.concurrencyValue >= 5).length,
+    'has-concurrency': SITES.filter((s) => s.concurrencyValue !== null).length,
     image: SITES.filter((s) => s.category === 'image').length,
     paused: SITES.filter((s) => s.status === 'paused').length,
   };
@@ -200,7 +200,7 @@ function renderCard(site) {
             <h2 class="card-title">${escapeHtml(site.name)}</h2>
             ${renderBadges(site)}
           </div>
-          ${site.subtitle && site.category !== 'image' ? `<p class="card-subtitle">${escapeHtml(site.subtitle)}</p>` : ''}
+          ${site.subtitle && site.category !== 'image' ? `<p class="card-subtitle${isPaused ? ' is-warning' : ''}">${escapeHtml(site.subtitle)}</p>` : ''}
         </div>
         <span class="checkin-tag ${site.hasCheckin ? 'has-value' : ''}" title="每日签到">
           ${escapeHtml(site.checkinHighlight)}
@@ -275,12 +275,12 @@ function renderTable(sites) {
               <span>${escapeHtml(site.name)}</span>
               ${renderBadges(site)}
             </div>
-            ${site.subtitle && site.category !== 'image' ? `<div class="table-site-note">${escapeHtml(site.subtitle)}</div>` : ''}
+            ${site.subtitle && site.category !== 'image' ? `<div class="table-site-note${site.status === 'paused' ? ' is-warning' : ''}">${escapeHtml(site.subtitle)}</div>` : ''}
           </td>
           <td style="min-width: 150px;" class="${site.hasCheckin ? 'spec-value is-strong' : 'spec-value is-muted'}">${escapeHtml(site.dailyCheckin)}</td>
           <td style="min-width: 170px;">${escapeHtml(site.signupBonus)}</td>
           <td style="min-width: 210px;">${escapeHtml(site.inviteReward)}</td>
-          <td style="min-width: 90px; white-space: nowrap;">${escapeHtml(site.concurrency)}</td>
+          <td style="min-width: 100px;">${escapeHtml(site.concurrency)}</td>
           <td style="min-width: 165px;">
             <div class="table-links">${linksHtml}</div>
           </td>
@@ -354,7 +354,7 @@ function renderApp() {
   const filterDefs = [
     { key: 'all', label: '全部', count: counts.all },
     { key: 'checkin', label: '有每日签到', count: counts.checkin },
-    { key: 'high-concurrency', label: '标明并发', count: counts['high-concurrency'] },
+    { key: 'has-concurrency', label: '标明并发', count: counts['has-concurrency'] },
     { key: 'image', label: '生图', count: counts.image },
     { key: 'paused', label: '拉闸中', count: counts.paused },
   ];
