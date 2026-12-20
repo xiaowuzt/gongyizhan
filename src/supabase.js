@@ -1,6 +1,9 @@
 import { createClient } from '@supabase/supabase-js';
 import {
   dbRowToSite,
+  deduplicateSiteLinks,
+  formatDuplicateMessage,
+  planImportBatch,
   dbRowToSubmission,
   getRoleCapabilities,
   normalizeRole,
@@ -196,17 +199,45 @@ export async function saveSiteMeta(key, value) {
   return data;
 }
 
-export async function bulkUpsertSites(rawList) {
+export async function checkSiteDuplicate(rawInput, ignoreSubmissionId = null) {
+  const client = requireClient();
+  const normalized = normalizeSiteInput(rawInput);
+  normalized.links = deduplicateSiteLinks(normalized.links);
+  const { data, error } = await client.rpc('check_site_duplicate', {
+    p_site_id: normalized.id,
+    p_name: normalized.name,
+    p_links: normalized.links,
+    p_ignore_submission_id: ignoreSubmissionId,
+  });
+  if (error) throw new Error(`查重失败：${error.message}`);
+  return data || { duplicate: false };
+}
+
+export async function bulkUpsertSites(rawList, { mode = 'skip' } = {}) {
   const client = requireClient();
   if (!Array.isArray(rawList) || rawList.length === 0) throw new Error('导入列表为空');
 
-  const rows = rawList.map((raw, idx) => {
-    const normalized = normalizeSiteInput(raw);
-    const validation = validateSiteInput(normalized);
-    if (!validation.ok) {
-      throw new Error(`第 ${idx + 1} 项（${normalized.name || normalized.id || '未命名'}）：${validation.errors[0]}`);
-    }
-    return siteToDbRow(normalized, (idx + 1) * 10);
+  const { sites: existingSites } = await fetchPublicCatalog();
+  const plan = planImportBatch(rawList, existingSites, mode);
+
+  if (plan.invalid.length > 0) {
+    const first = plan.invalid[0];
+    throw new Error(`第 ${first.index} 项（${first.name}）格式错误：${first.error}`);
+  }
+
+  if (plan.toWrite.length === 0) {
+    return {
+      written: [],
+      insertedCount: 0,
+      updatedCount: 0,
+      skipped: plan.skipped,
+    };
+  }
+
+  let maxOrder = existingSites.reduce((max, s) => Math.max(max, s.sortOrder || 0), 0);
+  const rows = plan.toWrite.map((entry) => {
+    const sortOrder = entry.existingSortOrder ?? (maxOrder += 10);
+    return siteToDbRow(entry.site, sortOrder);
   });
 
   const { data, error } = await client
@@ -216,18 +247,29 @@ export async function bulkUpsertSites(rawList) {
     .order('sort_order', { ascending: true });
 
   if (error) throw new Error(`批量写入失败：${error.message}`);
-  return (data || []).map(dbRowToSite);
+  return {
+    written: (data || []).map(dbRowToSite),
+    insertedCount: plan.insertedCount,
+    updatedCount: plan.updatedCount,
+    skipped: plan.skipped,
+  };
 }
 
 export async function submitSiteSubmission(rawInput, submitterNote = '') {
   const client = requireClient();
   const normalized = normalizeSiteInput(rawInput);
+  normalized.links = deduplicateSiteLinks(normalized.links);
   const validation = validateSiteInput(normalized);
   if (!validation.ok) throw new Error(validation.errors[0]);
 
+  const dup = await checkSiteDuplicate(normalized);
+  if (dup?.duplicate) {
+    throw new Error(formatDuplicateMessage(dup));
+  }
+
   const row = submissionToDbRow(normalized, submitterNote);
   const { data, error } = await client.from('site_submissions').insert(row).select('*').single();
-  if (error) throw new Error(`提交投稿失败：${error.message}`);
+  if (error) throw new Error(error.message.includes('重复投稿') ? error.message : `提交投稿失败：${error.message}`);
   return dbRowToSubmission(data);
 }
 

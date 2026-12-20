@@ -250,33 +250,80 @@ export function renderDeleteModal({ site, deleting, error }) {
   `;
 }
 
-export function renderImportModal({ jsonText, error, importing }) {
+export function renderImportModal({ jsonText, dedupMode = 'skip', preview = null, error, importing }) {
+  let previewHtml = '';
+  if (preview) {
+    if (preview.parseError) {
+      previewHtml = `<div class="import-preview-box" style="color: var(--danger);">${escapeHtml(preview.parseError)}</div>`;
+    } else {
+      const skippedItems = (preview.skipped || [])
+        .slice(0, 6)
+        .map((s) => `<li>#${s.index} ${escapeHtml(s.name)}：${escapeHtml(s.reason)}</li>`)
+        .join('');
+      const moreSkipped =
+        (preview.skipped || []).length > 6
+          ? `<li>……其余 ${(preview.skipped || []).length - 6} 条重复项已省略</li>`
+          : '';
+      const invalidItems = (preview.invalid || [])
+        .slice(0, 4)
+        .map((s) => `<li style="color: var(--danger);">#${s.index} ${escapeHtml(s.name)}：${escapeHtml(s.error)}</li>`)
+        .join('');
+
+      previewHtml = `
+        <div class="import-preview-box">
+          <div class="import-preview-stats">
+            <span style="color: var(--accent);">将新增 ${preview.insertedCount} 条</span>
+            ${preview.updatedCount > 0 ? `<span style="color: var(--blue);">将更新 ${preview.updatedCount} 条</span>` : ''}
+            <span style="color: var(--amber);">自动去重跳过 ${(preview.skipped || []).length} 条</span>
+            ${(preview.invalid || []).length > 0 ? `<span style="color: var(--danger);">格式错误 ${(preview.invalid || []).length} 条</span>` : ''}
+          </div>
+          ${skippedItems || invalidItems ? `<ul class="import-preview-list">${invalidItems}${skippedItems}${moreSkipped}</ul>` : ''}
+        </div>
+      `;
+    }
+  }
+
   return `
     <div class="modal-backdrop" id="modal-backdrop">
       <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
         <div class="modal-head">
-          <h2 class="modal-title" id="import-modal-title">批量导入 JSON</h2>
+          <h2 class="modal-title" id="import-modal-title">批量导入 JSON（自动去重）</h2>
           <button type="button" class="btn btn-icon-sm" data-close-modal title="关闭" aria-label="关闭">${iconSvg(X, 15, 2)}</button>
         </div>
         <div class="modal-body">
           ${error ? `<div class="alert alert-danger">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px;">
-            <label class="btn" style="height: 30px; font-size: 12px;">
-              ${iconSvg(Upload, 13, 2)}<span>选择 JSON 文件</span>
-              <input type="file" id="import-file-input" accept=".json,application/json" style="display: none;" />
-            </label>
-            <button type="button" class="btn" id="load-builtin-json-btn" style="height: 30px; font-size: 12px;"><span>填入内置 12 站点数据</span></button>
+          <div class="import-mode-row">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <label class="btn" style="height: 30px; font-size: 12px;">
+                ${iconSvg(Upload, 13, 2)}<span>选择 JSON 文件</span>
+                <input type="file" id="import-file-input" accept=".json,application/json" style="display: none;" />
+              </label>
+              <button type="button" class="btn" id="load-example-json-btn" style="height: 30px; font-size: 12px;"><span>填入示例 JSON</span></button>
+              <button type="button" class="btn" id="copy-example-json-btn" style="height: 30px; font-size: 12px;"><span>复制示例 JSON</span></button>
+              <button type="button" class="btn" id="load-builtin-json-btn" style="height: 30px; font-size: 12px;"><span>内置 12 站</span></button>
+            </div>
           </div>
+
+          <div class="import-mode-row">
+            <span class="form-label" style="margin: 0;">去重策略（按 ID / 站点名称 / 邀请链接域名与频道）</span>
+            <div class="segmented" role="group" aria-label="去重策略">
+              <button type="button" class="segmented-btn ${dedupMode === 'skip' ? 'is-active' : ''}" data-import-mode="skip" style="height: 28px; font-size: 12px;">跳过重复</button>
+              <button type="button" class="segmented-btn ${dedupMode === 'update_by_id' ? 'is-active' : ''}" data-import-mode="update_by_id" style="height: 28px; font-size: 12px;">同 ID 覆盖更新</button>
+            </div>
+          </div>
+
           <div class="form-field">
-            <label class="form-label" for="import-json-textarea">粘贴站点数组 JSON（按 id 增量更新/插入）</label>
-            <textarea class="textarea textarea-mono" id="import-json-textarea" style="min-height: 220px;" placeholder='[{"id": "example", "name": "示例站", ...}]'>${escapeHtml(jsonText)}</textarea>
+            <label class="form-label" for="import-json-textarea">粘贴站点 JSON（支持数组 <code>[...]</code> 或 <code>{"verifiedDate": "...", "sites": [...]}</code>）</label>
+            <textarea class="textarea textarea-mono" id="import-json-textarea" style="min-height: 200px;" placeholder='{"verifiedDate":"2026-12-20","sites":[...]}'>${escapeHtml(jsonText)}</textarea>
           </div>
+
+          <div id="import-preview-mount">${previewHtml}</div>
         </div>
         <div class="modal-foot">
           <button type="button" class="btn" data-close-modal ${importing ? 'disabled' : ''}>取消</button>
           <button type="button" class="btn btn-primary" id="confirm-import-btn" ${importing ? 'disabled' : ''}>
             ${importing ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Check, 14, 2)}
-            <span>${importing ? '写入中...' : '确认写入数据库'}</span>
+            <span>${importing ? '写入中...' : '去重并写入数据库'}</span>
           </button>
         </div>
       </div>

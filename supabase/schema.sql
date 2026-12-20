@@ -247,7 +247,216 @@ create trigger trg_guard_site_update_fields
   before update on public.sites
   for each row execute function public.guard_site_update_fields();
 
--- Server-side trigger: enforce authoritative submitter identity/role and pending state
+-- Deduplication helpers (ID, normalized name, canonical invite link host / channel path)
+create or replace function public.normalize_site_name(p_name text)
+returns text
+language sql
+immutable
+as $$
+  select lower(regexp_replace(trim(coalesce(p_name, '')), '\s+', '', 'g'));
+$$;
+
+create or replace function public.extract_link_key(raw_url text)
+returns text
+language plpgsql
+immutable
+as $$
+declare
+  cleaned text := trim(coalesce(raw_url, ''));
+  without_proto text;
+  without_qf text;
+  slash_pos integer;
+  host_part text;
+  path_part text;
+begin
+  if cleaned = '' then
+    return '';
+  end if;
+
+  without_proto := regexp_replace(cleaned, '^https?://', '', 'i');
+  without_qf := split_part(split_part(without_proto, '#', 1), '?', 1);
+  slash_pos := strpos(without_qf, '/');
+
+  if slash_pos > 0 then
+    host_part := lower(substring(without_qf from 1 for slash_pos - 1));
+    path_part := regexp_replace(substring(without_qf from slash_pos), '/+$', '');
+  else
+    host_part := lower(without_qf);
+    path_part := '';
+  end if;
+
+  host_part := regexp_replace(host_part, '^www\.', '');
+  if host_part = '' then
+    return '';
+  end if;
+
+  if host_part in ('t.me', 'telegram.me', 'discord.gg', 'discord.com', 'github.com', 'linux.do', 'qm.qq.com', 'jq.qq.com') then
+    if path_part = '' then
+      return host_part;
+    end if;
+    if host_part in ('t.me', 'telegram.me') and left(path_part, 2) = '/+' then
+      return host_part || path_part;
+    end if;
+    return host_part || lower(path_part);
+  end if;
+
+  return host_part;
+end;
+$$;
+
+create or replace function public.extract_link_keys(p_links jsonb)
+returns text[]
+language sql
+immutable
+as $$
+  select coalesce(
+    array(
+      select distinct key_val
+      from (
+        select public.extract_link_key(elem->>'url') as key_val
+        from jsonb_array_elements(
+          case when p_links is not null and jsonb_typeof(p_links) = 'array' then p_links else '[]'::jsonb end
+        ) as elem
+      ) t
+      where key_val <> ''
+    ),
+    array[]::text[]
+  );
+$$;
+
+create or replace function public.check_site_duplicate(
+  p_site_id text,
+  p_name text,
+  p_links jsonb,
+  p_ignore_submission_id uuid default null
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  norm_id text := lower(trim(coalesce(p_site_id, '')));
+  norm_name text := public.normalize_site_name(p_name);
+  req_keys text[] := public.extract_link_keys(p_links);
+  rec record;
+  shared_key text;
+begin
+  -- 1. Check already-published sites
+  if norm_id <> '' then
+    select id, name into rec from public.sites where id = norm_id limit 1;
+    if found then
+      return jsonb_build_object(
+        'duplicate', true,
+        'source', 'site',
+        'reason', 'id',
+        'matched_id', rec.id,
+        'matched_name', rec.name,
+        'matched_key', norm_id
+      );
+    end if;
+  end if;
+
+  if norm_name <> '' then
+    select id, name into rec
+    from public.sites
+    where public.normalize_site_name(name) = norm_name
+    limit 1;
+    if found then
+      return jsonb_build_object(
+        'duplicate', true,
+        'source', 'site',
+        'reason', 'name',
+        'matched_id', rec.id,
+        'matched_name', rec.name,
+        'matched_key', rec.name
+      );
+    end if;
+  end if;
+
+  if coalesce(array_length(req_keys, 1), 0) > 0 then
+    select s.id, s.name, k as shared_k into rec
+    from public.sites s,
+         unnest(public.extract_link_keys(s.links)) as k
+    where k = any(req_keys)
+    limit 1;
+    if found then
+      return jsonb_build_object(
+        'duplicate', true,
+        'source', 'site',
+        'reason', 'link',
+        'matched_id', rec.id,
+        'matched_name', rec.name,
+        'matched_key', rec.shared_k
+      );
+    end if;
+  end if;
+
+  -- 2. Check pending submissions
+  if norm_id <> '' then
+    select id, site_id, name into rec
+    from public.site_submissions
+    where review_status = 'pending'
+      and (p_ignore_submission_id is null or id <> p_ignore_submission_id)
+      and site_id = norm_id
+    limit 1;
+    if found then
+      return jsonb_build_object(
+        'duplicate', true,
+        'source', 'pending_submission',
+        'reason', 'id',
+        'matched_id', rec.site_id,
+        'matched_name', rec.name,
+        'matched_key', norm_id
+      );
+    end if;
+  end if;
+
+  if norm_name <> '' then
+    select id, site_id, name into rec
+    from public.site_submissions
+    where review_status = 'pending'
+      and (p_ignore_submission_id is null or id <> p_ignore_submission_id)
+      and public.normalize_site_name(name) = norm_name
+    limit 1;
+    if found then
+      return jsonb_build_object(
+        'duplicate', true,
+        'source', 'pending_submission',
+        'reason', 'name',
+        'matched_id', rec.site_id,
+        'matched_name', rec.name,
+        'matched_key', rec.name
+      );
+    end if;
+  end if;
+
+  if coalesce(array_length(req_keys, 1), 0) > 0 then
+    select s.site_id, s.name, k as shared_k into rec
+    from public.site_submissions s,
+         unnest(public.extract_link_keys(s.links)) as k
+    where s.review_status = 'pending'
+      and (p_ignore_submission_id is null or s.id <> p_ignore_submission_id)
+      and k = any(req_keys)
+    limit 1;
+    if found then
+      return jsonb_build_object(
+        'duplicate', true,
+        'source', 'pending_submission',
+        'reason', 'link',
+        'matched_id', rec.site_id,
+        'matched_name', rec.name,
+        'matched_key', rec.shared_k
+      );
+    end if;
+  end if;
+
+  return jsonb_build_object('duplicate', false);
+end;
+$$;
+
+-- Server-side trigger: enforce authoritative submitter identity/role, pending state, and deduplication
 create or replace function public.prepare_site_submission()
 returns trigger
 language plpgsql
@@ -258,6 +467,9 @@ declare
   caller_uid uuid := auth.uid();
   caller_email text;
   caller_role text;
+  dup jsonb;
+  dup_source_label text;
+  dup_reason_label text;
 begin
   if caller_uid is null then
     raise exception 'authentication required' using errcode = '42501';
@@ -275,11 +487,24 @@ begin
     raise exception 'at least one invite link is required' using errcode = '22023';
   end if;
 
+  new.site_id := lower(trim(new.site_id));
+  new.name := trim(new.name);
+
+  dup := public.check_site_duplicate(new.site_id, new.name, new.links, null);
+  if coalesce((dup->>'duplicate')::boolean, false) then
+    dup_source_label := case when dup->>'source' = 'site' then '已收录站点' else '待审核投稿' end;
+    dup_reason_label := case dup->>'reason'
+      when 'id' then '站点 ID 重复（' || coalesce(dup->>'matched_key', '') || '）'
+      when 'name' then '站点名称重复（' || coalesce(dup->>'matched_name', '') || '）'
+      else '链接地址重复（' || coalesce(dup->>'matched_key', '') || '）'
+    end;
+    raise exception '重复投稿：与%「%」冲突，%', dup_source_label, coalesce(dup->>'matched_name', ''), dup_reason_label
+      using errcode = '23505';
+  end if;
+
   select email into caller_email from auth.users where id = caller_uid;
   caller_role := public.get_my_role();
 
-  new.site_id := lower(trim(new.site_id));
-  new.name := trim(new.name);
   new.submitted_by := caller_uid;
   new.submitted_by_email := coalesce(caller_email, '');
   new.submitted_by_role := case
@@ -410,6 +635,22 @@ begin
 
     if exists (select 1 from public.sites where id = final_site_id) then
       raise exception '站点 ID "%" 已存在，请修改站点 ID 后再通过', final_site_id using errcode = '23505';
+    end if;
+
+    if exists (
+      select 1 from public.sites
+      where public.normalize_site_name(name) = public.normalize_site_name(sub.name)
+    ) then
+      raise exception '已存在同名站点「%」，请核对后拒绝重复投稿', sub.name using errcode = '23505';
+    end if;
+
+    if exists (
+      select 1
+      from public.sites s,
+           unnest(public.extract_link_keys(s.links)) as k
+      where k = any(public.extract_link_keys(sub.links))
+    ) then
+      raise exception '该投稿的邀请链接域名/频道已存在于已上架站点中，请核对是否重复' using errcode = '23505';
     end if;
 
     select coalesce(max(sort_order), 0) + 10 into next_sort from public.sites;
@@ -717,3 +958,7 @@ grant execute on function public.review_submission(uuid, text, text, text) to au
 grant execute on function public.list_admin_users() to authenticated;
 grant execute on function public.set_admin_role_by_email(text, text) to authenticated;
 grant execute on function public.remove_admin_user(uuid) to authenticated;
+grant execute on function public.normalize_site_name(text) to anon, authenticated;
+grant execute on function public.extract_link_key(text) to anon, authenticated;
+grant execute on function public.extract_link_keys(jsonb) to anon, authenticated;
+grant execute on function public.check_site_duplicate(text, text, jsonb, uuid) to authenticated;

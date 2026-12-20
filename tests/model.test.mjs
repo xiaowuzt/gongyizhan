@@ -11,7 +11,11 @@ import {
   dbRowToSubmission,
   getAssignableRoles,
   getRoleCapabilities,
+  IMPORT_EXAMPLE_PAYLOAD,
+  deduplicateSiteLinks,
+  extractLinkKey,
   isValidHttpUrl,
+  planImportBatch,
   normalizeSiteInput,
   siteToDbRow,
   slugifySiteId,
@@ -124,4 +128,66 @@ test('schema.sql enforces 4-tier roles, links protection trigger, and RLS polici
 
   const seed = fs.readFileSync(resolve(__dirname, '../supabase/seed.sql'), 'utf8');
   assert.ok(seed.includes(`'${VERIFIED_DATE}'`));
+});
+test('extractLinkKey normalizes website hosts and preserves Telegram channel/invite paths', () => {
+  assert.equal(extractLinkKey('https://www.jarvisai.to/register?aff=AAA'), 'jarvisai.to');
+  assert.equal(extractLinkKey('https://jarvisai.to/sign-up?aff=BBB'), 'jarvisai.to');
+  assert.equal(extractLinkKey('https://t.me/xingchi66bot?start=inv_111'), 't.me/xingchi66bot');
+  assert.equal(extractLinkKey('https://t.me/xingchi66bot?start=inv_222'), 't.me/xingchi66bot');
+  assert.equal(extractLinkKey('https://t.me/+_xDvKsQzKqtjZGE5'), 't.me/+_xDvKsQzKqtjZGE5');
+  assert.notEqual(extractLinkKey('https://t.me/iosiosa'), extractLinkKey('https://t.me/xingchi66bot'));
+});
+
+test('planImportBatch deduplicates inside batch and against existing sites in skip and update_by_id modes', () => {
+  const existing = SITES.slice(0, 2); // jarvis, omniai
+  const incoming = [
+    // 1. Exact duplicate by ID
+    { ...existing[0] },
+    // 2. Different ID, same host with different aff code -> duplicate link!
+    {
+      id: 'jarvis-alt',
+      name: '另一个名字',
+      links: [{ label: '邀请', url: 'https://jarvisai.to/register?aff=OTHER', channel: 'web' }],
+    },
+    // 3. Different ID, same name (case/spaces) -> duplicate name!
+    {
+      id: 'omni-dup',
+      name: '  omniai ',
+      links: [{ label: '邀请', url: 'https://unique-domain-1.example.com', channel: 'web' }],
+    },
+    // 4. Genuine new site with duplicated intra-site URL
+    {
+      id: 'brand-new',
+      name: '全新公益站',
+      links: [
+        { label: '入口1', url: 'https://newsite.example.com/reg?aff=1', channel: 'web' },
+        { label: '入口2', url: 'https://newsite.example.com/reg?aff=1/', channel: 'web' },
+      ],
+    },
+    // 5. Batch-internal duplicate of #4 by host
+    {
+      id: 'brand-new-2',
+      name: '全新公益站镜像',
+      links: [{ label: '入口', url: 'https://newsite.example.com/reg?aff=2', channel: 'web' }],
+    },
+  ];
+
+  const skipPlan = planImportBatch(incoming, existing, 'skip');
+  assert.equal(skipPlan.insertedCount, 1);
+  assert.equal(skipPlan.updatedCount, 0);
+  assert.equal(skipPlan.skipped.length, 4);
+  assert.equal(skipPlan.toWrite[0].site.id, 'brand-new');
+  assert.equal(skipPlan.toWrite[0].site.links.length, 1);
+
+  const updatePlan = planImportBatch(incoming, existing, 'update_by_id');
+  assert.equal(updatePlan.insertedCount, 1);
+  assert.equal(updatePlan.updatedCount, 1);
+  assert.equal(updatePlan.skipped.length, 3);
+});
+
+test('IMPORT_EXAMPLE_PAYLOAD validates cleanly with zero invalid entries', () => {
+  const plan = planImportBatch(IMPORT_EXAMPLE_PAYLOAD.sites, SITES, 'skip');
+  assert.equal(plan.invalid.length, 0);
+  assert.equal(plan.insertedCount, IMPORT_EXAMPLE_PAYLOAD.sites.length);
+  assert.equal(deduplicateSiteLinks(IMPORT_EXAMPLE_PAYLOAD.sites[0].links).length, 2);
 });

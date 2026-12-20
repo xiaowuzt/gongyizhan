@@ -648,7 +648,7 @@ function bindWorkspaceEvents() {
   });
 
   document.getElementById('open-import-btn')?.addEventListener('click', () => {
-    state.modal = { type: 'import', jsonText: '', error: null, importing: false };
+    state.modal = { type: 'import', jsonText: '', dedupMode: 'skip', preview: null, error: null, importing: false };
     renderModalRoot();
   });
 

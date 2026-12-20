@@ -1,5 +1,5 @@
 import { SITES as BUILTIN_SITES } from './data.js';
-import { getRequiredReviewerLabel, normalizeSiteInput, slugifySiteId, validateSiteInput } from './model.js';
+import { getRequiredReviewerLabel, IMPORT_EXAMPLE_PAYLOAD, normalizeSiteInput, planImportBatch, slugifySiteId, validateSiteInput } from './model.js';
 import {
   createSiteDirect,
   updateSiteDirect,
@@ -256,11 +256,68 @@ export function bindDeleteModalEvents(ctx) {
   });
 }
 
+function computeImportPreview(rawText, existingSites, mode) {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { parseError: 'JSON 语法有误，请检查引号、逗号或括号。' };
+  }
+  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.sites) ? parsed.sites : null;
+  if (!list || list.length === 0) {
+    return { parseError: '未找到有效的 sites 数组。' };
+  }
+  return planImportBatch(list, existingSites, mode);
+}
+
 export function bindImportModalEvents(ctx) {
   const { state, renderModalRoot, loadSitesData, showToast } = ctx;
   const backdrop = document.getElementById('modal-backdrop');
   const textarea = document.getElementById('import-json-textarea');
   if (!backdrop || !textarea) return;
+
+  const refreshPreviewOnly = () => {
+    state.modal.jsonText = textarea.value;
+    state.modal.preview = computeImportPreview(textarea.value, state.sites, state.modal.dedupMode || 'skip');
+    const mount = document.getElementById('import-preview-mount');
+    if (!mount) return;
+    const p = state.modal.preview;
+    if (!p) {
+      mount.innerHTML = '';
+      return;
+    }
+    if (p.parseError) {
+      mount.innerHTML = `<div class="import-preview-box" style="color: var(--danger);">${p.parseError}</div>`;
+      return;
+    }
+    const esc = (s) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    const skippedItems = (p.skipped || [])
+      .slice(0, 6)
+      .map((s) => `<li>#${s.index} ${esc(s.name)}：${esc(s.reason)}</li>`)
+      .join('');
+    const moreSkipped = (p.skipped || []).length > 6 ? `<li>……其余 ${(p.skipped || []).length - 6} 条重复项已省略</li>` : '';
+    const invalidItems = (p.invalid || [])
+      .slice(0, 4)
+      .map((s) => `<li style="color: var(--danger);">#${s.index} ${esc(s.name)}：${esc(s.error)}</li>`)
+      .join('');
+    mount.innerHTML = `
+      <div class="import-preview-box">
+        <div class="import-preview-stats">
+          <span style="color: var(--accent);">将新增 ${p.insertedCount} 条</span>
+          ${p.updatedCount > 0 ? `<span style="color: var(--blue);">将更新 ${p.updatedCount} 条</span>` : ''}
+          <span style="color: var(--amber);">自动去重跳过 ${(p.skipped || []).length} 条</span>
+          ${(p.invalid || []).length > 0 ? `<span style="color: var(--danger);">格式错误 ${(p.invalid || []).length} 条</span>` : ''}
+        </div>
+        ${skippedItems || invalidItems ? `<ul class="import-preview-list">${invalidItems}${skippedItems}${moreSkipped}</ul>` : ''}
+      </div>
+    `;
+  };
 
   backdrop.querySelectorAll('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -270,22 +327,51 @@ export function bindImportModalEvents(ctx) {
     });
   });
 
+  backdrop.querySelectorAll('[data-import-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.modal.jsonText = textarea.value;
+      state.modal.dedupMode = btn.dataset.importMode;
+      state.modal.preview = computeImportPreview(textarea.value, state.sites, state.modal.dedupMode);
+      renderModalRoot();
+    });
+  });
+
+  textarea.addEventListener('input', refreshPreviewOnly);
+
   document.getElementById('import-file-input')?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const text = await file.text();
-    state.modal.jsonText = text;
     textarea.value = text;
+    state.modal.error = null;
+    refreshPreviewOnly();
+  });
+
+  document.getElementById('load-example-json-btn')?.addEventListener('click', () => {
+    textarea.value = JSON.stringify(IMPORT_EXAMPLE_PAYLOAD, null, 2);
+    state.modal.error = null;
+    refreshPreviewOnly();
+  });
+
+  document.getElementById('copy-example-json-btn')?.addEventListener('click', async () => {
+    const text = JSON.stringify(IMPORT_EXAMPLE_PAYLOAD, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制示例 JSON');
+    } catch {
+      showToast('复制失败，请点击「填入示例 JSON」手动复制');
+    }
   });
 
   document.getElementById('load-builtin-json-btn')?.addEventListener('click', () => {
-    const text = JSON.stringify(BUILTIN_SITES, null, 2);
-    state.modal.jsonText = text;
-    textarea.value = text;
+    textarea.value = JSON.stringify(BUILTIN_SITES, null, 2);
+    state.modal.error = null;
+    refreshPreviewOnly();
   });
 
   document.getElementById('confirm-import-btn')?.addEventListener('click', async () => {
     const rawText = textarea.value.trim();
+    const mode = state.modal.dedupMode || 'skip';
     state.modal.jsonText = rawText;
     if (!rawText) {
       state.modal.error = '请先粘贴或选择 JSON 内容。';
@@ -306,17 +392,36 @@ export function bindImportModalEvents(ctx) {
       renderModalRoot();
       return;
     }
+
+    const preview = planImportBatch(list, state.sites, mode);
+    state.modal.preview = preview;
+    if (preview.invalid.length > 0) {
+      const first = preview.invalid[0];
+      state.modal.error = `第 ${first.index} 项（${first.name}）格式错误：${first.error}`;
+      renderModalRoot();
+      return;
+    }
+    if (preview.toWrite.length === 0) {
+      state.modal.error = `去重后无新增或需更新站点（已跳过 ${preview.skipped.length} 条重复项）。`;
+      renderModalRoot();
+      return;
+    }
+
     state.modal.error = null;
     state.modal.importing = true;
     renderModalRoot();
     try {
-      const saved = await bulkUpsertSites(list);
+      const res = await bulkUpsertSites(list, { mode });
       if (parsed && !Array.isArray(parsed) && typeof parsed.verifiedDate === 'string' && parsed.verifiedDate.trim()) {
         await saveSiteMeta('verified_date', parsed.verifiedDate.trim());
       }
       state.modal = null;
       await loadSitesData(false);
-      showToast(`已成功写入 ${saved.length} 个站点`);
+      const parts = [];
+      if (res.insertedCount > 0) parts.push(`新增 ${res.insertedCount} 条`);
+      if (res.updatedCount > 0) parts.push(`更新 ${res.updatedCount} 条`);
+      if (res.skipped.length > 0) parts.push(`去重跳过 ${res.skipped.length} 条`);
+      showToast(`导入完成：${parts.join('，')}`);
     } catch (err) {
       state.modal.importing = false;
       state.modal.error = err?.message || '批量导入失败';

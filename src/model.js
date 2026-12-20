@@ -309,3 +309,241 @@ export function dbRowToSubmission(row) {
     createdAt: row.created_at ?? null,
   };
 }
+export const IMPORT_EXAMPLE_PAYLOAD = {
+  verifiedDate: '2026-12-20',
+  sites: [
+    {
+      id: 'demo-api',
+      name: '示例公益站 API',
+      subtitle: '额度每日 00:00 重置（选填）',
+      status: 'active',
+      category: 'api',
+      hasCheckin: true,
+      checkinScore: 100,
+      checkinHighlight: '+$100/天',
+      concurrencyValue: 10,
+      signupBonus: '新人注册送 $50',
+      dailyCheckin: '每日登录签到 +$100/天',
+      inviteReward: '邀请人与好友各得 $50',
+      concurrency: '10',
+      links: [
+        {
+          label: '邀请链接',
+          url: 'https://api.example.com/register?aff=DEMO123',
+          channel: 'web',
+        },
+        {
+          label: 'TG 群领码',
+          url: 'https://t.me/example_gongyizhan',
+          channel: 'telegram',
+        },
+      ],
+    },
+    {
+      id: 'demo-image',
+      name: '示例生图公益站',
+      subtitle: '生图',
+      status: 'active',
+      category: 'image',
+      hasCheckin: true,
+      checkinScore: 20,
+      checkinHighlight: '+20 Credit/天',
+      concurrencyValue: null,
+      signupBonus: '20 Credit',
+      dailyCheckin: '+20 Credit/天',
+      inviteReward: '双方各得 20 Credit',
+      concurrency: '未标明',
+      links: [
+        {
+          label: '邀请链接',
+          url: 'https://draw.example.org/sign-up?invite=DRAW99',
+          channel: 'web',
+        },
+      ],
+    },
+  ],
+};
+
+const SHARED_PATH_HOSTS = new Set([
+  't.me',
+  'telegram.me',
+  'discord.gg',
+  'discord.com',
+  'github.com',
+  'linux.do',
+  'qm.qq.com',
+  'jq.qq.com',
+]);
+
+export function normalizeSiteName(name) {
+  return String(name ?? '')
+    .trim()
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+export function extractLinkKey(rawUrl) {
+  const cleaned = String(rawUrl ?? '').trim();
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (!host) return '';
+    if (SHARED_PATH_HOSTS.has(host)) {
+      const path = parsed.pathname.replace(/\/+$/, '');
+      if (!path) return host;
+      if ((host === 't.me' || host === 'telegram.me') && path.startsWith('/+')) {
+        return `${host}${path}`;
+      }
+      return `${host}${path.toLowerCase()}`;
+    }
+    return host;
+  } catch {
+    return '';
+  }
+}
+
+export function extractLinkKeys(links) {
+  if (!Array.isArray(links)) return [];
+  const seen = new Set();
+  for (const link of links) {
+    const k = extractLinkKey(link?.url);
+    if (k) seen.add(k);
+  }
+  return [...seen];
+}
+
+export function deduplicateSiteLinks(links) {
+  if (!Array.isArray(links)) return [];
+  const seenUrls = new Set();
+  const result = [];
+  for (const raw of links) {
+    const link = normalizeLink(raw);
+    if (!link.url) continue;
+    const urlKey = link.url.trim().toLowerCase().replace(/\/+$/, '');
+    if (seenUrls.has(urlKey)) continue;
+    seenUrls.add(urlKey);
+    result.push(link);
+  }
+  return result;
+}
+
+export function formatDuplicateMessage(dup) {
+  if (!dup || !dup.duplicate) return '';
+  const sourceLabel = dup.source === 'pending_submission' ? '待审核投稿' : '已收录站点';
+  const matchedName = dup.matched_name || dup.matchedName || '';
+  const matchedKey = dup.matched_key || dup.matchedKey || '';
+  if (dup.reason === 'id') {
+    return `重复条目：与${sourceLabel}「${matchedName}」的站点 ID（${matchedKey}）冲突`;
+  }
+  if (dup.reason === 'name') {
+    return `重复条目：与${sourceLabel}「${matchedName}」同名`;
+  }
+  return `重复条目：与${sourceLabel}「${matchedName}」的链接地址（${matchedKey}）重复`;
+}
+
+/**
+ * Plan a deduplicated batch import against existing DB sites.
+ * mode: 'skip' (skip any duplicate by id / name / link) | 'update_by_id' (update matched id, still dedup batch & cross-id name/link)
+ */
+export function planImportBatch(rawList, existingSites = [], mode = 'skip') {
+  const existingById = new Map();
+  const existingByName = new Map();
+  const existingByLink = new Map();
+
+  for (const s of existingSites) {
+    const id = String(s.id || '').trim().toLowerCase();
+    const nameKey = normalizeSiteName(s.name);
+    if (id) existingById.set(id, s);
+    if (nameKey && !existingByName.has(nameKey)) existingByName.set(nameKey, s);
+    for (const k of extractLinkKeys(s.links)) {
+      if (!existingByLink.has(k)) existingByLink.set(k, s);
+    }
+  }
+
+  const seenBatchIds = new Set();
+  const seenBatchNames = new Map();
+  const seenBatchLinks = new Map();
+
+  const toWrite = [];
+  const skipped = [];
+  const invalid = [];
+
+  rawList.forEach((raw, idx) => {
+    const normalized = normalizeSiteInput(raw);
+    normalized.links = deduplicateSiteLinks(normalized.links);
+    const check = validateSiteInput(normalized);
+    if (!check.ok) {
+      invalid.push({ index: idx + 1, name: normalized.name || normalized.id || `第 ${idx + 1} 项`, error: check.errors[0] });
+      return;
+    }
+
+    const nameKey = normalizeSiteName(normalized.name);
+    const linkKeys = extractLinkKeys(normalized.links);
+
+    // 1. Batch-internal deduplication
+    if (seenBatchIds.has(normalized.id)) {
+      skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `导入列表内重复（同 ID：${normalized.id}）` });
+      return;
+    }
+    if (nameKey && seenBatchNames.has(nameKey)) {
+      skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `导入列表内重复（与「${seenBatchNames.get(nameKey)}」同名）` });
+      return;
+    }
+    const batchDupLink = linkKeys.find((k) => seenBatchLinks.has(k));
+    if (batchDupLink) {
+      skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `导入列表内重复（与「${seenBatchLinks.get(batchDupLink)}」同域名/频道：${batchDupLink}）` });
+      return;
+    }
+
+    // 2. Existing-database deduplication
+    const matchedIdSite = existingById.get(normalized.id);
+    const matchedNameSite = nameKey ? existingByName.get(nameKey) : null;
+    const matchedLinkEntry = linkKeys
+      .map((k) => ({ key: k, site: existingByLink.get(k) }))
+      .find((entry) => Boolean(entry.site));
+
+    if (mode === 'skip') {
+      if (matchedIdSite) {
+        skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `库内已存在（同 ID，已收录站点「${matchedIdSite.name}」）` });
+        return;
+      }
+      if (matchedNameSite) {
+        skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `库内已存在（与「${matchedNameSite.name}」同名）` });
+        return;
+      }
+      if (matchedLinkEntry) {
+        skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `库内已存在（与「${matchedLinkEntry.site.name}」同链接：${matchedLinkEntry.key}）` });
+        return;
+      }
+    } else if (mode === 'update_by_id') {
+      if (matchedNameSite && matchedNameSite.id !== normalized.id) {
+        skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `与库内其他站点「${matchedNameSite.name}」(${matchedNameSite.id}) 同名冲突` });
+        return;
+      }
+      if (matchedLinkEntry && matchedLinkEntry.site.id !== normalized.id) {
+        skipped.push({ index: idx + 1, name: normalized.name, id: normalized.id, reason: `与库内其他站点「${matchedLinkEntry.site.name}」(${matchedLinkEntry.site.id}) 同链接冲突：${matchedLinkEntry.key}` });
+        return;
+      }
+    }
+
+    seenBatchIds.add(normalized.id);
+    if (nameKey) seenBatchNames.set(nameKey, normalized.name);
+    for (const k of linkKeys) seenBatchLinks.set(k, normalized.name);
+
+    toWrite.push({
+      site: normalized,
+      action: matchedIdSite ? 'update' : 'insert',
+      existingSortOrder: matchedIdSite ? matchedIdSite.sortOrder : null,
+    });
+  });
+
+  return {
+    toWrite,
+    insertedCount: toWrite.filter((x) => x.action === 'insert').length,
+    updatedCount: toWrite.filter((x) => x.action === 'update').length,
+    skipped,
+    invalid,
+  };
+}
