@@ -14,10 +14,17 @@ import {
   Sparkles,
   Link2,
   RotateCcw,
+  Settings2,
+  RefreshCw,
 } from 'lucide';
-import { SITES, VERIFIED_DATE } from './data.js';
+import { SITES as FALLBACK_SITES, VERIFIED_DATE as FALLBACK_DATE } from './data.js';
+import { fetchPublicCatalog, isSupabaseConfigured } from './supabase.js';
 
 const state = {
+  sites: FALLBACK_SITES,
+  verifiedDate: FALLBACK_DATE,
+  dataSource: isSupabaseConfigured ? 'loading' : 'local',
+  loadError: null,
   view: 'cards',
   filter: 'all',
   sort: 'default',
@@ -39,7 +46,7 @@ function iconSvg(iconDef, size = 15, strokeWidth = 2) {
 }
 
 function escapeHtml(str) {
-  return String(str)
+  return String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -88,7 +95,7 @@ async function copyText(text, key, toastMessage) {
 function getFilteredSites() {
   const q = state.query.trim().toLowerCase();
 
-  let list = SITES.filter((site) => {
+  let list = state.sites.filter((site) => {
     if (state.filter === 'checkin' && !site.hasCheckin) return false;
     if (state.filter === 'has-concurrency' && site.concurrencyValue === null) return false;
     if (state.filter === 'paused' && site.status !== 'paused') return false;
@@ -102,7 +109,7 @@ function getFilteredSites() {
       site.dailyCheckin,
       site.inviteReward,
       site.concurrency,
-      ...site.links.map((l) => `${l.label} ${l.url}`),
+      ...(site.links || []).map((l) => `${l.label} ${l.url}`),
     ]
       .join(' ')
       .toLowerCase();
@@ -125,11 +132,11 @@ function getFilteredSites() {
 
 function getFilterCounts() {
   return {
-    all: SITES.length,
-    checkin: SITES.filter((s) => s.hasCheckin).length,
-    'has-concurrency': SITES.filter((s) => s.concurrencyValue !== null).length,
-    image: SITES.filter((s) => s.category === 'image').length,
-    paused: SITES.filter((s) => s.status === 'paused').length,
+    all: state.sites.length,
+    checkin: state.sites.filter((s) => s.hasCheckin).length,
+    'has-concurrency': state.sites.filter((s) => s.concurrencyValue !== null).length,
+    image: state.sites.filter((s) => s.category === 'image').length,
+    paused: state.sites.filter((s) => s.status === 'paused').length,
   };
 }
 
@@ -143,7 +150,7 @@ function renderBadges(site) {
   if (site.category === 'image') {
     badges.push(`<span class="pill pill-image">${iconSvg(Sparkles, 11, 2.2)}生图</span>`);
   }
-  if (site.links.some((l) => l.channel === 'telegram')) {
+  if ((site.links || []).some((l) => l.channel === 'telegram')) {
     badges.push(`<span class="pill pill-tg">${iconSvg(Send, 11, 2.2)}TG</span>`);
   }
   return badges.join('');
@@ -151,9 +158,10 @@ function renderBadges(site) {
 
 function renderCard(site) {
   const isPaused = site.status === 'paused';
-  const showLinkLabel = site.links.length > 1 || site.links[0].label !== '邀请链接';
+  const links = site.links || [];
+  const showLinkLabel = links.length > 1 || (links[0] && links[0].label !== '邀请链接');
 
-  const linksHtml = site.links
+  const linksHtml = links
     .map((link, idx) => {
       const copyKey = `${site.id}-${idx}`;
       const isCopied = state.copiedKey === copyKey;
@@ -233,12 +241,13 @@ function renderCard(site) {
 function renderTable(sites) {
   const rows = sites
     .map((site) => {
-      const linksHtml = site.links
+      const links = site.links || [];
+      const linksHtml = links
         .map((link, idx) => {
           const copyKey = `tbl-${site.id}-${idx}`;
           const isCopied = state.copiedKey === copyKey;
           const isTg = link.channel === 'telegram';
-          const shortLabel = site.links.length > 1 ? link.label : isTg ? 'TG 邀请' : '前往注册';
+          const shortLabel = links.length > 1 ? link.label : isTg ? 'TG 邀请' : '前往注册';
           return `
             <div class="table-link-item">
               <a
@@ -313,8 +322,24 @@ function renderContentOnly() {
   if (!mount) return;
   const filtered = getFilteredSites();
 
+  const noticeHtml = state.loadError
+    ? `
+      <div class="sync-banner" role="alert">
+        <div class="sync-banner-text">
+          ${iconSvg(AlertTriangle, 14, 2)}
+          <span>实时数据拉取失败，当前显示本地快照（${escapeHtml(state.loadError)}）</span>
+        </div>
+        <button type="button" class="btn" id="retry-sync-btn" style="height: 28px; font-size: 12px;">
+          ${iconSvg(RefreshCw, 13, 2)}
+          <span>重试</span>
+        </button>
+      </div>
+    `
+    : '';
+
   if (filtered.length === 0) {
     mount.innerHTML = `
+      ${noticeHtml}
       <div class="empty-state">
         <div>${iconSvg(Search, 24, 1.8)}</div>
         <p>没有匹配的站点</p>
@@ -333,23 +358,49 @@ function renderContentOnly() {
         renderApp();
       });
     }
+    bindRetrySync();
     return;
   }
 
-  const metaHtml = `<div class="results-meta"><span>显示 ${filtered.length} / ${SITES.length} 个站点</span></div>`;
+  const syncLabel =
+    state.dataSource === 'loading'
+      ? '同步实时数据中...'
+      : state.dataSource === 'supabase'
+        ? '实时数据已同步'
+        : '';
+
+  const metaHtml = `
+    <div class="results-meta">
+      <span>显示 ${filtered.length} / ${state.sites.length} 个站点</span>
+      ${syncLabel ? `<span class="sync-meta">${escapeHtml(syncLabel)}</span>` : ''}
+    </div>
+  `;
+
   if (state.view === 'table') {
-    mount.innerHTML = `${metaHtml}${renderTable(filtered)}`;
+    mount.innerHTML = `${noticeHtml}${metaHtml}${renderTable(filtered)}`;
   } else {
-    mount.innerHTML = `${metaHtml}<div class="card-grid">${filtered.map(renderCard).join('')}</div>`;
+    mount.innerHTML = `${noticeHtml}${metaHtml}<div class="card-grid">${filtered.map(renderCard).join('')}</div>`;
+  }
+  bindRetrySync();
+}
+
+function bindRetrySync() {
+  const retryBtn = document.getElementById('retry-sync-btn');
+  if (retryBtn) {
+    retryBtn.addEventListener('click', () => {
+      void loadRemoteCatalog();
+    });
   }
 }
 
 function renderApp() {
   const app = document.getElementById('app');
   const counts = getFilterCounts();
-  const activeCount = SITES.filter((s) => s.status === 'active').length;
+  const activeCount = state.sites.filter((s) => s.status === 'active').length;
   const checkinCount = counts.checkin;
-  const totalLinks = SITES.reduce((acc, s) => acc + s.links.length, 0);
+  const totalLinks = state.sites.reduce((acc, s) => acc + (s.links || []).length, 0);
+
+  document.title = `公益站邀请链接清单 · ${state.verifiedDate} 核查`;
 
   const filterDefs = [
     { key: 'all', label: '全部', count: counts.all },
@@ -366,7 +417,7 @@ function renderApp() {
           <span class="brand-mark">${iconSvg(Link2, 18, 2.2)}</span>
           <div class="brand-title-group">
             <h1 class="brand-title">公益站邀请链接清单</h1>
-            <span class="verified-badge">${iconSvg(CalendarCheck2, 12, 2.2)}${VERIFIED_DATE} 核查</span>
+            <span class="verified-badge">${iconSvg(CalendarCheck2, 12, 2.2)}${escapeHtml(state.verifiedDate)} 核查</span>
           </div>
         </div>
 
@@ -383,6 +434,10 @@ function renderApp() {
           <button type="button" class="btn" id="copy-all-btn" title="复制全部邀请链接">
             ${iconSvg(Copy, 14, 2)}<span>复制全部</span>
           </button>
+
+          <a class="btn btn-icon" href="./admin.html" title="管理后台" aria-label="管理后台">
+            ${iconSvg(Settings2, 15, 2)}
+          </a>
         </div>
       </div>
     </header>
@@ -390,7 +445,7 @@ function renderApp() {
     <section class="kpi-band" aria-label="清单概览">
       <div class="container">
         <div class="kpi-grid">
-          <div class="kpi-item"><span class="kpi-label">收录站点</span><span class="kpi-value">${SITES.length}</span></div>
+          <div class="kpi-item"><span class="kpi-label">收录站点</span><span class="kpi-value">${state.sites.length}</span></div>
           <div class="kpi-item"><span class="kpi-label">正常可用</span><span class="kpi-value accent">${activeCount}</span></div>
           <div class="kpi-item"><span class="kpi-label">支持每日签到</span><span class="kpi-value">${checkinCount}</span></div>
           <div class="kpi-item"><span class="kpi-label">可用邀请入口</span><span class="kpi-value">${totalLinks}</span></div>
@@ -431,7 +486,7 @@ function renderApp() {
 
     <footer class="site-footer">
       <div class="container footer-inner">
-        <span>公益站邀请链接清单 · 数据核查日期 ${VERIFIED_DATE}</span>
+        <span>公益站邀请链接清单 · 数据核查日期 ${escapeHtml(state.verifiedDate)}</span>
         <span>站点政策与额度可能随站方调整变化，请以注册页实时说明为准</span>
       </div>
     </footer>
@@ -518,7 +573,7 @@ function bindEvents() {
     copyAllBtn.addEventListener('click', () => {
       const filtered = getFilteredSites();
       const lines = filtered.flatMap((site) =>
-        site.links.map((l) => {
+        (site.links || []).map((l) => {
           const suffix = site.links.length > 1 ? ` (${l.label})` : '';
           return `${site.name}${suffix}: ${l.url}`;
         })
@@ -537,4 +592,31 @@ function bindEvents() {
   }
 }
 
+async function loadRemoteCatalog() {
+  if (!isSupabaseConfigured) return;
+  state.dataSource = 'loading';
+  state.loadError = null;
+  renderContentOnly();
+
+  try {
+    const remote = await fetchPublicCatalog();
+    if (remote.sites.length > 0) {
+      state.sites = remote.sites;
+    }
+    if (remote.verifiedDate) {
+      state.verifiedDate = remote.verifiedDate;
+    }
+    state.dataSource = 'supabase';
+    state.loadError = null;
+    renderApp();
+  } catch (err) {
+    state.dataSource = 'fallback';
+    state.loadError = err?.message || '网络连接异常';
+    renderContentOnly();
+  }
+}
+
 renderApp();
+if (isSupabaseConfigured) {
+  void loadRemoteCatalog();
+}
