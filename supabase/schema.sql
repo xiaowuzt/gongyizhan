@@ -1,5 +1,7 @@
--- Gongyizhan Supabase Schema & RLS Policies
--- Run in Supabase SQL Editor on a fresh or existing project (idempotent).
+-- Gongyizhan Supabase Schema, RBAC (super_admin / admin / user), and Submissions
+-- Idempotent: safe to run on fresh or existing databases.
+
+create extension if not exists pgcrypto;
 
 create table if not exists public.site_meta (
   key text primary key,
@@ -32,8 +34,56 @@ create index if not exists sites_sort_order_idx on public.sites (sort_order asc,
 create table if not exists public.admin_users (
   user_id uuid primary key references auth.users (id) on delete cascade,
   email text,
+  role text not null default 'admin',
   created_at timestamptz not null default now()
 );
+
+alter table public.admin_users
+  add column if not exists role text not null default 'admin';
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'admin_users_role_check'
+      and conrelid = 'public.admin_users'::regclass
+  ) then
+    alter table public.admin_users
+      add constraint admin_users_role_check check (role in ('super_admin', 'admin'));
+  end if;
+end $$;
+
+create table if not exists public.site_submissions (
+  id uuid primary key default gen_random_uuid(),
+  site_id text not null,
+  name text not null,
+  subtitle text not null default '',
+  status text not null default 'active' check (status in ('active', 'paused')),
+  category text not null default 'api' check (category in ('api', 'image')),
+  has_checkin boolean not null default false,
+  checkin_score integer not null default 0 check (checkin_score >= 0),
+  checkin_highlight text not null default '无',
+  concurrency_value integer check (concurrency_value is null or concurrency_value >= 0),
+  signup_bonus text not null default '未标明',
+  daily_checkin text not null default '无',
+  invite_reward text not null default '未标明',
+  concurrency text not null default '未标明',
+  links jsonb not null default '[]'::jsonb check (jsonb_typeof(links) = 'array'),
+  submitter_note text not null default '',
+  submitted_by uuid not null references auth.users (id) on delete cascade,
+  submitted_by_email text not null default '',
+  submitted_by_role text not null default 'user' check (submitted_by_role in ('user', 'admin', 'super_admin')),
+  review_status text not null default 'pending' check (review_status in ('pending', 'approved', 'rejected')),
+  review_note text not null default '',
+  reviewed_by uuid references auth.users (id) on delete set null,
+  reviewed_by_email text not null default '',
+  reviewed_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists site_submissions_status_idx on public.site_submissions (review_status, created_at desc);
+create index if not exists site_submissions_submitter_idx on public.site_submissions (submitted_by, created_at desc);
 
 create or replace function public.set_updated_at()
 returns trigger
@@ -55,6 +105,43 @@ create trigger trg_site_meta_updated_at
   before update on public.site_meta
   for each row execute function public.set_updated_at();
 
+drop trigger if exists trg_site_submissions_updated_at on public.site_submissions;
+create trigger trg_site_submissions_updated_at
+  before update on public.site_submissions
+  for each row execute function public.set_updated_at();
+
+-- Role helpers
+create or replace function public.get_my_role()
+returns text
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select case
+    when auth.uid() is null then 'anon'
+    else coalesce(
+      (select role from public.admin_users where user_id = auth.uid()),
+      'user'
+    )
+  end;
+$$;
+
+create or replace function public.is_super_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.admin_users
+    where user_id = auth.uid()
+      and role = 'super_admin'
+  );
+$$;
+
 create or replace function public.is_admin()
 returns boolean
 language sql
@@ -66,9 +153,65 @@ as $$
     select 1
     from public.admin_users
     where user_id = auth.uid()
+      and role in ('admin', 'super_admin')
   );
 $$;
 
+-- Server-side trigger: never trust client-supplied submitter identity, role, or review state
+create or replace function public.prepare_site_submission()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  caller_uid uuid := auth.uid();
+  caller_email text;
+  caller_role text;
+begin
+  if caller_uid is null then
+    raise exception 'authentication required' using errcode = '42501';
+  end if;
+
+  if new.site_id is null or lower(trim(new.site_id)) !~ '^[a-z0-9][a-z0-9_-]{0,63}$' then
+    raise exception 'invalid site_id format' using errcode = '22023';
+  end if;
+
+  if new.name is null or trim(new.name) = '' then
+    raise exception 'site name is required' using errcode = '22023';
+  end if;
+
+  if new.links is null or jsonb_typeof(new.links) <> 'array' or jsonb_array_length(new.links) = 0 then
+    raise exception 'at least one invite link is required' using errcode = '22023';
+  end if;
+
+  select email into caller_email from auth.users where id = caller_uid;
+  caller_role := public.get_my_role();
+
+  new.site_id := lower(trim(new.site_id));
+  new.name := trim(new.name);
+  new.submitted_by := caller_uid;
+  new.submitted_by_email := coalesce(caller_email, '');
+  new.submitted_by_role := case
+    when caller_role in ('super_admin', 'admin') then caller_role
+    else 'user'
+  end;
+  new.review_status := 'pending';
+  new.review_note := '';
+  new.reviewed_by := null;
+  new.reviewed_by_email := '';
+  new.reviewed_at := null;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_prepare_site_submission on public.site_submissions;
+create trigger trg_prepare_site_submission
+  before insert on public.site_submissions
+  for each row execute function public.prepare_site_submission();
+
+-- Super-admin only: reorder published sites
 create or replace function public.reorder_sites(ordered_ids text[])
 returns void
 language plpgsql
@@ -79,8 +222,8 @@ declare
   idx integer;
   sid text;
 begin
-  if not public.is_admin() then
-    raise exception 'admin permission required' using errcode = '42501';
+  if not public.is_super_admin() then
+    raise exception 'super_admin permission required' using errcode = '42501';
   end if;
 
   if ordered_ids is null or array_length(ordered_ids, 1) is null then
@@ -96,12 +239,244 @@ begin
 end;
 $$;
 
--- Enable Row Level Security
+-- Atomic review RPC: enforces hierarchy (admin reviews user submissions; super_admin reviews all including admin submissions)
+create or replace function public.review_submission(
+  p_submission_id uuid,
+  p_decision text,
+  p_review_note text default '',
+  p_site_id_override text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  caller_uid uuid := auth.uid();
+  caller_role text;
+  caller_email text;
+  sub public.site_submissions%rowtype;
+  final_site_id text;
+  next_sort integer;
+begin
+  if caller_uid is null then
+    raise exception 'authentication required' using errcode = '42501';
+  end if;
+
+  caller_role := public.get_my_role();
+  if caller_role not in ('admin', 'super_admin') then
+    raise exception 'admin permission required' using errcode = '42501';
+  end if;
+
+  if p_decision not in ('approved', 'rejected') then
+    raise exception 'invalid review decision' using errcode = '22023';
+  end if;
+
+  select * into sub
+  from public.site_submissions
+  where id = p_submission_id
+  for update;
+
+  if not found then
+    raise exception '投稿记录不存在' using errcode = 'P0002';
+  end if;
+
+  if sub.review_status <> 'pending' then
+    raise exception '该投稿已被审核处理，请刷新列表' using errcode = '22023';
+  end if;
+
+  if sub.submitted_by_role <> 'user' and caller_role <> 'super_admin' then
+    raise exception '管理员提交的公益站必须由超级管理员审核' using errcode = '42501';
+  end if;
+
+  if sub.submitted_by = caller_uid and caller_role <> 'super_admin' then
+    raise exception '不能审核自己提交的公益站' using errcode = '42501';
+  end if;
+
+  select email into caller_email from auth.users where id = caller_uid;
+
+  if p_decision = 'approved' then
+    final_site_id := coalesce(nullif(lower(trim(p_site_id_override)), ''), sub.site_id);
+    if final_site_id !~ '^[a-z0-9][a-z0-9_-]{0,63}$' then
+      raise exception '站点 ID 格式无效（仅支持小写字母、数字、连字符和下划线）' using errcode = '22023';
+    end if;
+
+    if exists (select 1 from public.sites where id = final_site_id) then
+      raise exception '站点 ID "%" 已存在，请修改站点 ID 后再通过', final_site_id using errcode = '23505';
+    end if;
+
+    select coalesce(max(sort_order), 0) + 10 into next_sort from public.sites;
+
+    insert into public.sites (
+      id, name, subtitle, status, category, has_checkin, checkin_score,
+      checkin_highlight, concurrency_value, signup_bonus, daily_checkin,
+      invite_reward, concurrency, links, sort_order
+    ) values (
+      final_site_id, sub.name, sub.subtitle, sub.status, sub.category,
+      sub.has_checkin, sub.checkin_score, sub.checkin_highlight,
+      sub.concurrency_value, sub.signup_bonus, sub.daily_checkin,
+      sub.invite_reward, sub.concurrency, sub.links, next_sort
+    );
+
+    update public.site_submissions
+    set
+      site_id = final_site_id,
+      review_status = 'approved',
+      review_note = coalesce(trim(p_review_note), ''),
+      reviewed_by = caller_uid,
+      reviewed_by_email = coalesce(caller_email, ''),
+      reviewed_at = now()
+    where id = p_submission_id;
+
+    return jsonb_build_object(
+      'id', p_submission_id,
+      'site_id', final_site_id,
+      'review_status', 'approved'
+    );
+  else
+    update public.site_submissions
+    set
+      review_status = 'rejected',
+      review_note = coalesce(trim(p_review_note), ''),
+      reviewed_by = caller_uid,
+      reviewed_by_email = coalesce(caller_email, ''),
+      reviewed_at = now()
+    where id = p_submission_id;
+
+    return jsonb_build_object(
+      'id', p_submission_id,
+      'site_id', sub.site_id,
+      'review_status', 'rejected'
+    );
+  end if;
+end;
+$$;
+
+-- Super-admin role management RPCs
+create or replace function public.list_admin_users()
+returns table (
+  user_id uuid,
+  email text,
+  role text,
+  created_at timestamptz
+)
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+begin
+  if not public.is_super_admin() then
+    raise exception 'super_admin permission required' using errcode = '42501';
+  end if;
+
+  return query
+  select
+    a.user_id,
+    coalesce(nullif(a.email, ''), u.email, '') as email,
+    a.role,
+    a.created_at
+  from public.admin_users a
+  left join auth.users u on u.id = a.user_id
+  order by case when a.role = 'super_admin' then 0 else 1 end, a.created_at asc;
+end;
+$$;
+
+create or replace function public.set_admin_role_by_email(
+  target_email text,
+  target_role text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  normalized_email text := lower(trim(coalesce(target_email, '')));
+  target_uid uuid;
+  actual_email text;
+  existing_role text;
+  super_count integer;
+begin
+  if not public.is_super_admin() then
+    raise exception 'super_admin permission required' using errcode = '42501';
+  end if;
+
+  if target_role not in ('admin', 'super_admin') then
+    raise exception '无效的角色类型' using errcode = '22023';
+  end if;
+
+  if normalized_email = '' then
+    raise exception '请输入邮箱地址' using errcode = '22023';
+  end if;
+
+  select id, email into target_uid, actual_email
+  from auth.users
+  where lower(email) = normalized_email
+  limit 1;
+
+  if target_uid is null then
+    raise exception '未找到该注册邮箱，请先让对方注册账号' using errcode = 'P0002';
+  end if;
+
+  select role into existing_role from public.admin_users where user_id = target_uid;
+  if existing_role = 'super_admin' and target_role <> 'super_admin' then
+    select count(*) into super_count from public.admin_users where role = 'super_admin';
+    if super_count <= 1 then
+      raise exception '系统至少需要保留一位超级管理员' using errcode = '22023';
+    end if;
+  end if;
+
+  insert into public.admin_users (user_id, email, role)
+  values (target_uid, actual_email, target_role)
+  on conflict (user_id) do update
+    set email = excluded.email,
+        role = excluded.role;
+
+  return jsonb_build_object(
+    'user_id', target_uid,
+    'email', actual_email,
+    'role', target_role
+  );
+end;
+$$;
+
+create or replace function public.remove_admin_user(target_user_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  existing_role text;
+  super_count integer;
+begin
+  if not public.is_super_admin() then
+    raise exception 'super_admin permission required' using errcode = '42501';
+  end if;
+
+  select role into existing_role from public.admin_users where user_id = target_user_id;
+  if existing_role is null then
+    return;
+  end if;
+
+  if existing_role = 'super_admin' then
+    select count(*) into super_count from public.admin_users where role = 'super_admin';
+    if super_count <= 1 then
+      raise exception '系统至少需要保留一位超级管理员' using errcode = '22023';
+    end if;
+  end if;
+
+  delete from public.admin_users where user_id = target_user_id;
+end;
+$$;
+
+-- Enable Row Level Security on all tables
 alter table public.sites enable row level security;
 alter table public.site_meta enable row level security;
 alter table public.admin_users enable row level security;
+alter table public.site_submissions enable row level security;
 
--- Public read access for catalog
+-- public.sites policies
 drop policy if exists "sites_public_select" on public.sites;
 create policy "sites_public_select"
   on public.sites
@@ -109,13 +484,15 @@ create policy "sites_public_select"
   to anon, authenticated
   using (true);
 
+-- Only super_admin can directly insert into public.sites (regular admin must submit for super_admin review)
 drop policy if exists "sites_admin_insert" on public.sites;
 create policy "sites_admin_insert"
   on public.sites
   for insert
   to authenticated
-  with check (public.is_admin());
+  with check (public.is_super_admin());
 
+-- Both admin and super_admin can update existing published sites
 drop policy if exists "sites_admin_update" on public.sites;
 create policy "sites_admin_update"
   on public.sites
@@ -124,13 +501,15 @@ create policy "sites_admin_update"
   using (public.is_admin())
   with check (public.is_admin());
 
+-- Strictly super_admin only can delete sites
 drop policy if exists "sites_admin_delete" on public.sites;
 create policy "sites_admin_delete"
   on public.sites
   for delete
   to authenticated
-  using (public.is_admin());
+  using (public.is_super_admin());
 
+-- public.site_meta policies (super_admin writes)
 drop policy if exists "site_meta_public_select" on public.site_meta;
 create policy "site_meta_public_select"
   on public.site_meta
@@ -143,34 +522,65 @@ create policy "site_meta_admin_insert"
   on public.site_meta
   for insert
   to authenticated
-  with check (public.is_admin());
+  with check (public.is_super_admin());
 
 drop policy if exists "site_meta_admin_update" on public.site_meta;
 create policy "site_meta_admin_update"
   on public.site_meta
   for update
   to authenticated
-  using (public.is_admin())
-  with check (public.is_admin());
+  using (public.is_super_admin())
+  with check (public.is_super_admin());
 
 drop policy if exists "site_meta_admin_delete" on public.site_meta;
 create policy "site_meta_admin_delete"
   on public.site_meta
   for delete
   to authenticated
-  using (public.is_admin());
+  using (public.is_super_admin());
 
--- Logged-in users can check only their own admin row; writes require SQL Editor / service_role
+-- public.admin_users policies (self select or super_admin select; mutations only via super_admin RPCs)
 drop policy if exists "admin_users_self_select" on public.admin_users;
 create policy "admin_users_self_select"
   on public.admin_users
   for select
   to authenticated
-  using (user_id = auth.uid());
+  using (user_id = auth.uid() or public.is_super_admin());
 
+-- public.site_submissions policies
+drop policy if exists "submissions_select" on public.site_submissions;
+create policy "submissions_select"
+  on public.site_submissions
+  for select
+  to authenticated
+  using (submitted_by = auth.uid() or public.is_admin());
+
+drop policy if exists "submissions_insert" on public.site_submissions;
+create policy "submissions_insert"
+  on public.site_submissions
+  for insert
+  to authenticated
+  with check (auth.uid() is not null);
+
+drop policy if exists "submissions_delete" on public.site_submissions;
+create policy "submissions_delete"
+  on public.site_submissions
+  for delete
+  to authenticated
+  using ((submitted_by = auth.uid() and review_status = 'pending') or public.is_super_admin());
+
+-- Grants
 grant usage on schema public to anon, authenticated;
 grant select on public.sites, public.site_meta to anon, authenticated;
 grant insert, update, delete on public.sites, public.site_meta to authenticated;
 grant select on public.admin_users to authenticated;
+grant select, insert, delete on public.site_submissions to authenticated;
+
+grant execute on function public.get_my_role() to anon, authenticated;
 grant execute on function public.is_admin() to anon, authenticated;
+grant execute on function public.is_super_admin() to anon, authenticated;
 grant execute on function public.reorder_sites(text[]) to authenticated;
+grant execute on function public.review_submission(uuid, text, text, text) to authenticated;
+grant execute on function public.list_admin_users() to authenticated;
+grant execute on function public.set_admin_role_by_email(text, text) to authenticated;
+grant execute on function public.remove_admin_user(uuid) to authenticated;

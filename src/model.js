@@ -2,6 +2,19 @@ export const VALID_STATUSES = ['active', 'paused'];
 export const VALID_CATEGORIES = ['api', 'image'];
 export const VALID_CHANNELS = ['web', 'telegram'];
 
+export const ROLE_LABELS = {
+  super_admin: '超级管理员',
+  admin: '管理员',
+  user: '注册用户',
+  anon: '访客',
+};
+
+export const REVIEW_STATUS_LABELS = {
+  pending: '待审核',
+  approved: '已通过',
+  rejected: '已拒绝',
+};
+
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export function isValidHttpUrl(value) {
@@ -58,7 +71,7 @@ export function normalizeSiteInput(raw) {
   const category = VALID_CATEGORIES.includes(raw?.category) ? raw.category : 'api';
 
   return {
-    id: String(raw?.id ?? '').trim().toLowerCase(),
+    id: String(raw?.id ?? raw?.siteId ?? raw?.site_id ?? '').trim().toLowerCase(),
     name: String(raw?.name ?? '').trim(),
     subtitle: String(raw?.subtitle ?? '').trim(),
     status,
@@ -156,4 +169,65 @@ export function siteToDbRow(site, sortOrder) {
     links: site.links,
     sort_order: sortOrder ?? site.sortOrder ?? 100,
   };
+}
+
+export function submissionToDbRow(site, submitterNote = '') {
+  return {
+    site_id: site.id,
+    name: site.name,
+    subtitle: site.subtitle,
+    status: site.status,
+    category: site.category,
+    has_checkin: site.hasCheckin,
+    checkin_score: site.checkinScore,
+    checkin_highlight: site.checkinHighlight,
+    concurrency_value: site.concurrencyValue,
+    signup_bonus: site.signupBonus,
+    daily_checkin: site.dailyCheckin,
+    invite_reward: site.inviteReward,
+    concurrency: site.concurrency,
+    links: site.links,
+    submitter_note: String(submitterNote ?? '').trim(),
+  };
+}
+
+export function dbRowToSubmission(row) {
+  return {
+    submissionId: row.id,
+    siteId: row.site_id,
+    name: row.name,
+    subtitle: row.subtitle ?? '',
+    status: row.status ?? 'active',
+    category: row.category ?? 'api',
+    hasCheckin: Boolean(row.has_checkin),
+    checkinScore: Number(row.checkin_score) || 0,
+    checkinHighlight: row.checkin_highlight ?? '无',
+    concurrencyValue: row.concurrency_value === null || row.concurrency_value === undefined ? null : Number(row.concurrency_value),
+    signupBonus: row.signup_bonus ?? '未标明',
+    dailyCheckin: row.daily_checkin ?? '无',
+    inviteReward: row.invite_reward ?? '未标明',
+    concurrency: row.concurrency ?? '未标明',
+    links: Array.isArray(row.links) ? row.links.map(normalizeLink) : [],
+    submitterNote: row.submitter_note ?? '',
+    submittedBy: row.submitted_by ?? null,
+    submittedByEmail: row.submitted_by_email ?? '',
+    submittedByRole: row.submitted_by_role ?? 'user',
+    reviewStatus: row.review_status ?? 'pending',
+    reviewNote: row.review_note ?? '',
+    reviewedBy: row.reviewed_by ?? null,
+    reviewedByEmail: row.reviewed_by_email ?? '',
+    reviewedAt: row.reviewed_at ?? null,
+    createdAt: row.created_at ?? null,
+  };
+}
+
+export function canReviewerHandleSubmission(reviewerRole, submission, reviewerUid = null) {
+  if (!submission || submission.reviewStatus !== 'pending') return false;
+  if (reviewerRole === 'super_admin') return true;
+  if (reviewerRole === 'admin') {
+    if (submission.submittedByRole !== 'user') return false;
+    if (reviewerUid && submission.submittedBy === reviewerUid) return false;
+    return true;
+  }
+  return false;
 }

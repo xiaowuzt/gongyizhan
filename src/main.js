@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Settings2,
   RefreshCw,
+  PlusCircle,
 } from 'lucide';
 import { SITES as FALLBACK_SITES, VERIFIED_DATE as FALLBACK_DATE } from './data.js';
 import { fetchPublicCatalog, isSupabaseConfigured } from './supabase.js';
@@ -434,6 +435,10 @@ function renderApp() {
           <button type="button" class="btn" id="copy-all-btn" title="复制全部邀请链接">
             ${iconSvg(Copy, 14, 2)}<span>复制全部</span>
           </button>
+
+          <a class="btn btn-primary" href="./submit.html" title="注册并登录投稿公益站">
+            ${iconSvg(PlusCircle, 14, 2)}<span>投稿</span>
+          </a>
 
           <a class="btn btn-icon" href="./admin.html" title="管理后台" aria-label="管理后台">
             ${iconSvg(Settings2, 15, 2)}

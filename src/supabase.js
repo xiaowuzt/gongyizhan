@@ -1,5 +1,12 @@
 import { createClient } from '@supabase/supabase-js';
-import { dbRowToSite, normalizeSiteInput, siteToDbRow, validateSiteInput } from './model.js';
+import {
+  dbRowToSite,
+  dbRowToSubmission,
+  normalizeSiteInput,
+  siteToDbRow,
+  submissionToDbRow,
+  validateSiteInput,
+} from './model.js';
 
 const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const SUPABASE_ANON_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
@@ -50,40 +57,45 @@ export async function fetchPublicCatalog() {
   };
 }
 
-export async function getAdminSession() {
+export async function getAuthSessionWithRole() {
   if (!isSupabaseConfigured || !supabase) {
-    return { configured: false, user: null, isAdmin: false, error: null };
+    return { configured: false, user: null, role: 'anon', isAdmin: false, isSuperAdmin: false, error: null };
   }
 
   const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
   if (sessionError) {
-    return { configured: true, user: null, isAdmin: false, error: sessionError.message };
+    return { configured: true, user: null, role: 'anon', isAdmin: false, isSuperAdmin: false, error: sessionError.message };
   }
 
   const user = sessionData?.session?.user ?? null;
   if (!user) {
-    return { configured: true, user: null, isAdmin: false, error: null };
+    return { configured: true, user: null, role: 'anon', isAdmin: false, isSuperAdmin: false, error: null };
   }
 
   const { data: adminRow, error: adminError } = await supabase
     .from('admin_users')
-    .select('user_id')
+    .select('user_id, role')
     .eq('user_id', user.id)
     .maybeSingle();
 
   if (adminError) {
-    return { configured: true, user, isAdmin: false, error: adminError.message };
+    return { configured: true, user, role: 'user', isAdmin: false, isSuperAdmin: false, error: adminError.message };
   }
 
+  const role = adminRow?.role === 'super_admin' ? 'super_admin' : adminRow?.role === 'admin' ? 'admin' : 'user';
   return {
     configured: true,
     user,
-    isAdmin: Boolean(adminRow?.user_id),
+    role,
+    isAdmin: role === 'admin' || role === 'super_admin',
+    isSuperAdmin: role === 'super_admin',
     error: null,
   };
 }
 
-export async function signInAdmin(email, password) {
+export const getAdminSession = getAuthSessionWithRole;
+
+export async function signInWithEmailPassword(email, password) {
   const client = requireClient();
   const { data, error } = await client.auth.signInWithPassword({
     email: email.trim(),
@@ -95,7 +107,25 @@ export async function signInAdmin(email, password) {
   return data;
 }
 
-export async function signOutAdmin() {
+export const signInAdmin = signInWithEmailPassword;
+
+export async function signUpWithEmailPassword(email, password) {
+  const client = requireClient();
+  const { data, error } = await client.auth.signUp({
+    email: email.trim(),
+    password,
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+  return {
+    user: data.user,
+    session: data.session,
+    needsEmailConfirm: Boolean(data.user && !data.session),
+  };
+}
+
+export async function signOutAccount() {
   const client = requireClient();
   const { error } = await client.auth.signOut();
   if (error) {
@@ -103,7 +133,10 @@ export async function signOutAdmin() {
   }
 }
 
-export async function saveSite(rawInput, sortOrder) {
+export const signOutAdmin = signOutAccount;
+
+// Direct insert into public.sites (super_admin only via RLS)
+export async function createSiteDirect(rawInput, sortOrder) {
   const client = requireClient();
   const normalized = normalizeSiteInput(rawInput);
   const validation = validateSiteInput(normalized);
@@ -114,12 +147,35 @@ export async function saveSite(rawInput, sortOrder) {
   const row = siteToDbRow(normalized, sortOrder ?? normalized.sortOrder);
   const { data, error } = await client
     .from('sites')
-    .upsert(row, { onConflict: 'id' })
+    .insert(row)
     .select('*')
     .single();
 
   if (error) {
-    throw new Error(`保存站点失败：${error.message}`);
+    throw new Error(`新增站点失败：${error.message}`);
+  }
+  return dbRowToSite(data);
+}
+
+// Update existing site in public.sites (admin & super_admin via RLS)
+export async function updateSiteDirect(rawInput, sortOrder) {
+  const client = requireClient();
+  const normalized = normalizeSiteInput(rawInput);
+  const validation = validateSiteInput(normalized);
+  if (!validation.ok) {
+    throw new Error(validation.errors[0]);
+  }
+
+  const { id, ...fields } = siteToDbRow(normalized, sortOrder ?? normalized.sortOrder);
+  const { data, error } = await client
+    .from('sites')
+    .update(fields)
+    .eq('id', id)
+    .select('*')
+    .single();
+
+  if (error) {
+    throw new Error(`更新站点失败：${error.message}`);
   }
   return dbRowToSite(data);
 }
@@ -194,4 +250,112 @@ export async function bulkUpsertSites(rawList) {
     throw new Error(`批量写入失败：${error.message}`);
   }
   return (data || []).map(dbRowToSite);
+}
+
+// Submissions (user & admin -> review queue)
+export async function submitSiteSubmission(rawInput, submitterNote = '') {
+  const client = requireClient();
+  const normalized = normalizeSiteInput(rawInput);
+  const validation = validateSiteInput(normalized);
+  if (!validation.ok) {
+    throw new Error(validation.errors[0]);
+  }
+
+  const row = submissionToDbRow(normalized, submitterNote);
+  const { data, error } = await client
+    .from('site_submissions')
+    .insert(row)
+    .select('*')
+    .single();
+
+  if (error) {
+    throw new Error(`提交投稿失败：${error.message}`);
+  }
+  return dbRowToSubmission(data);
+}
+
+export async function fetchMySubmissions(userId) {
+  const client = requireClient();
+  const { data, error } = await client
+    .from('site_submissions')
+    .select('*')
+    .eq('submitted_by', userId)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    throw new Error(`加载我的投稿失败：${error.message}`);
+  }
+  return (data || []).map(dbRowToSubmission);
+}
+
+export async function withdrawSubmission(submissionId) {
+  const client = requireClient();
+  const { error } = await client
+    .from('site_submissions')
+    .delete()
+    .eq('id', submissionId);
+
+  if (error) {
+    throw new Error(`撤回投稿失败：${error.message}`);
+  }
+}
+
+export async function fetchAllSubmissions() {
+  const client = requireClient();
+  const { data, error } = await client
+    .from('site_submissions')
+    .select('*')
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    throw new Error(`加载投稿审核队列失败：${error.message}`);
+  }
+  return (data || []).map(dbRowToSubmission);
+}
+
+export async function reviewSubmission({ submissionId, decision, reviewNote = '', siteIdOverride = null }) {
+  const client = requireClient();
+  const { data, error } = await client.rpc('review_submission', {
+    p_submission_id: submissionId,
+    p_decision: decision,
+    p_review_note: reviewNote,
+    p_site_id_override: siteIdOverride || null,
+  });
+
+  if (error) {
+    throw new Error(error.message);
+  }
+  return data;
+}
+
+// Super-admin role management
+export async function fetchAdminUsers() {
+  const client = requireClient();
+  const { data, error } = await client.rpc('list_admin_users');
+  if (error) {
+    throw new Error(`加载管理员列表失败：${error.message}`);
+  }
+  return data || [];
+}
+
+export async function setAdminRoleByEmail(email, role) {
+  const client = requireClient();
+  const { data, error } = await client.rpc('set_admin_role_by_email', {
+    target_email: email,
+    target_role: role,
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+  return data;
+}
+
+export async function removeAdminUser(userId) {
+  const client = requireClient();
+  const { error } = await client.rpc('remove_admin_user', {
+    target_user_id: userId,
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
 }

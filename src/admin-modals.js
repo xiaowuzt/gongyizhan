@@ -1,0 +1,278 @@
+import {
+  Plus,
+  Trash2,
+  X,
+  AlertTriangle,
+  Loader2,
+  Save,
+  Send,
+  Lock,
+  Upload,
+  Check,
+  CheckCircle2,
+  XCircle,
+} from 'lucide';
+import { escapeHtml, iconSvg } from './admin-ui.js';
+
+export function renderSiteModal({ mode, draft, error, saving }) {
+  const isEdit = mode === 'edit';
+  const isSubmitApproval = mode === 'submit-approval';
+  const links = draft.links?.length ? draft.links : [{ label: '邀请链接', url: '', channel: 'web' }];
+
+  const modalTitle = isEdit
+    ? `编辑站点 · ${escapeHtml(draft.name)}`
+    : isSubmitApproval
+      ? '提交新公益站（需超管审核）'
+      : '新增站点（直接上架）';
+
+  const submitLabel = isSubmitApproval ? '提交给超管审核' : '保存到数据库';
+
+  const linksHtml = links
+    .map(
+      (link, idx) => `
+      <div class="link-editor-row" data-link-index="${idx}">
+        <input type="text" class="input" data-link-field="label" placeholder="标签（如 邀请链接）" value="${escapeHtml(link.label)}" />
+        <input type="url" class="input" data-link-field="url" placeholder="https://..." value="${escapeHtml(link.url)}" />
+        <select class="select" data-link-field="channel" aria-label="渠道类型">
+          <option value="web" ${link.channel === 'web' ? 'selected' : ''}>网页</option>
+          <option value="telegram" ${link.channel === 'telegram' ? 'selected' : ''}>TG</option>
+        </select>
+        <button type="button" class="btn btn-icon btn-danger-ghost" data-remove-link="${idx}" title="删除此链接" aria-label="删除此链接" ${links.length <= 1 ? 'disabled' : ''}>${iconSvg(Trash2, 14, 2)}</button>
+      </div>
+    `
+    )
+    .join('');
+
+  return `
+    <div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="site-modal-title">
+        <div class="modal-head">
+          <h2 class="modal-title" id="site-modal-title">${modalTitle}</h2>
+          <button type="button" class="btn btn-icon-sm" data-close-modal title="关闭" aria-label="关闭">${iconSvg(X, 15, 2)}</button>
+        </div>
+
+        <form id="site-editor-form" style="display: flex; flex-direction: column; min-height: 0; flex: 1;">
+          <div class="modal-body">
+            ${isSubmitApproval ? `<div class="alert alert-info">${iconSvg(Lock, 15, 2)}<span>普通管理员新增的公益站会进入「投稿审核」队列，待超级管理员审核通过后才会显示到前台。</span></div>` : ''}
+            ${error ? `<div class="alert alert-danger" role="alert">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="form-label" for="field-name">站点名称 *</label>
+                <input class="input" id="field-name" name="name" required placeholder="例如 贾维斯 / OmniAI" value="${escapeHtml(draft.name)}" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="field-id">
+                  <span>站点 ID *</span>
+                  <span class="form-hint">${isEdit ? '主键不可改' : '小写字母/数字/-'}</span>
+                </label>
+                <input class="input" id="field-id" name="id" required placeholder="例如 jarvis" value="${escapeHtml(draft.id)}" ${isEdit ? 'disabled' : ''} />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <span class="form-label">站点状态</span>
+                <div class="segmented" role="group" aria-label="站点状态">
+                  <button type="button" class="segmented-btn ${draft.status === 'active' ? 'is-active' : ''}" data-set-status="active" style="flex: 1;">可用</button>
+                  <button type="button" class="segmented-btn ${draft.status === 'paused' ? 'is-active' : ''}" data-set-status="paused" style="flex: 1;">拉闸中</button>
+                </div>
+              </div>
+              <div class="form-field">
+                <span class="form-label">站点分类</span>
+                <div class="segmented" role="group" aria-label="站点分类">
+                  <button type="button" class="segmented-btn ${draft.category === 'api' ? 'is-active' : ''}" data-set-category="api" style="flex: 1;">API 站</button>
+                  <button type="button" class="segmented-btn ${draft.category === 'image' ? 'is-active' : ''}" data-set-category="image" style="flex: 1;">生图</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="field-subtitle"><span>备注说明</span><span class="form-hint">拉闸原因或额度到期提醒，选填</span></label>
+              <input class="input" id="field-subtitle" name="subtitle" placeholder="例如 额度24小时到期，需每日登录续期" value="${escapeHtml(draft.subtitle)}" />
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <span class="form-label">每日签到开关</span>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="field-has-checkin" name="hasCheckin" ${draft.hasCheckin ? 'checked' : ''} />
+                  <span>支持每日签到</span>
+                </label>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="field-checkin-score"><span>签到排序分值</span><span class="form-hint">用于「每日签到优先」排序</span></label>
+                <input class="input" id="field-checkin-score" name="checkinScore" type="number" min="0" step="1" value="${escapeHtml(draft.checkinScore)}" ${!draft.hasCheckin ? 'disabled' : ''} />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="form-label" for="field-checkin-highlight">签到右上角简标</label>
+                <input class="input" id="field-checkin-highlight" name="checkinHighlight" placeholder="例如 +$300/天 或 无" value="${escapeHtml(draft.checkinHighlight)}" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="field-daily-checkin">每日签到详细说明</label>
+                <input class="input" id="field-daily-checkin" name="dailyCheckin" placeholder="例如 基础 $288 + 连签递增" value="${escapeHtml(draft.dailyCheckin)}" />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-field">
+                <label class="form-label" for="field-concurrency">并发限制说明</label>
+                <input class="input" id="field-concurrency" name="concurrency" placeholder="例如 100 或 未标明" value="${escapeHtml(draft.concurrency)}" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="field-concurrency-value"><span>并发数值</span><span class="form-hint">留空表示未标明并发</span></label>
+                <input class="input" id="field-concurrency-value" name="concurrencyValue" type="number" min="0" step="1" placeholder="留空或填数字" value="${draft.concurrencyValue === null || draft.concurrencyValue === undefined ? '' : escapeHtml(draft.concurrencyValue)}" />
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="field-signup-bonus">注册送</label>
+              <textarea class="textarea" id="field-signup-bonus" name="signupBonus" placeholder="例如 新人 $50">${escapeHtml(draft.signupBonus)}</textarea>
+            </div>
+
+            <div class="form-field">
+              <label class="form-label" for="field-invite-reward">邀请奖励</label>
+              <textarea class="textarea" id="field-invite-reward" name="inviteReward" placeholder="例如 邀请人与好友各 $50">${escapeHtml(draft.inviteReward)}</textarea>
+            </div>
+
+            <div class="links-section">
+              <div class="links-section-head">
+                <span class="form-label">邀请链接 *</span>
+                <button type="button" class="btn" id="add-link-row-btn" style="height: 28px; padding: 0 9px; font-size: 12px;">${iconSvg(Plus, 13, 2)}<span>添加链接</span></button>
+              </div>
+              <div class="links-editor-list" id="links-editor-list">${linksHtml}</div>
+            </div>
+
+            ${
+              isSubmitApproval
+                ? `
+              <div class="form-field" style="margin-top: 14px;">
+                <label class="form-label" for="field-submitter-note">给超级管理员的补充说明（选填）</label>
+                <input class="input" id="field-submitter-note" placeholder="例如 已实测可用，请审核上架" value="${escapeHtml(draft.submitterNote || '')}" />
+              </div>
+            `
+                : ''
+            }
+          </div>
+
+          <div class="modal-foot">
+            <button type="button" class="btn" data-close-modal ${saving ? 'disabled' : ''}>取消</button>
+            <button type="submit" class="btn btn-primary" ${saving ? 'disabled' : ''}>
+              ${saving ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(isSubmitApproval ? Send : Save, 14, 2)}
+              <span>${saving ? '提交中...' : submitLabel}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+export function renderReviewModal({ submission, decision, siteIdOverride, reviewNote, error, submitting }) {
+  const isApprove = decision === 'approved';
+  return `
+    <div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-panel modal-panel-sm" role="dialog" aria-modal="true" aria-labelledby="review-modal-title">
+        <div class="modal-head">
+          <h2 class="modal-title" id="review-modal-title">${isApprove ? '审核通过并上架' : '拒绝投稿'}</h2>
+          <button type="button" class="btn btn-icon-sm" data-close-modal title="关闭" aria-label="关闭">${iconSvg(X, 15, 2)}</button>
+        </div>
+        <form id="review-decision-form">
+          <div class="modal-body">
+            ${error ? `<div class="alert alert-danger">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
+            <p style="margin: 0 0 12px; font-size: 13px; color: var(--text-secondary);">
+              站点：<strong>${escapeHtml(submission.name)}</strong>（提交人：${escapeHtml(submission.submittedByEmail || '-')}）
+            </p>
+            ${
+              isApprove
+                ? `
+              <div class="form-field">
+                <label class="form-label" for="review-site-id">
+                  <span>上架站点 ID</span>
+                  <span class="form-hint">若与已有 ID 冲突可在此修改</span>
+                </label>
+                <input class="input" id="review-site-id" required value="${escapeHtml(siteIdOverride)}" />
+              </div>
+            `
+                : ''
+            }
+            <div class="form-field">
+              <label class="form-label" for="review-note-input">${isApprove ? '审核备注（选填）' : '拒绝原因（建议填写）'}</label>
+              <textarea class="textarea" id="review-note-input" placeholder="${isApprove ? '例如 信息核验无误，已上架' : '例如 邀请链接已失效 / 与已有站点重复'}">${escapeHtml(reviewNote)}</textarea>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" data-close-modal ${submitting ? 'disabled' : ''}>取消</button>
+            <button type="submit" class="btn ${isApprove ? 'btn-primary' : 'btn-danger'}" ${submitting ? 'disabled' : ''}>
+              ${submitting ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(isApprove ? CheckCircle2 : XCircle, 14, 2)}
+              <span>${submitting ? '处理中...' : isApprove ? '确认通过并上架' : '确认拒绝'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+export function renderDeleteModal({ site, deleting, error }) {
+  return `
+    <div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-panel modal-panel-sm" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+        <div class="modal-head">
+          <h2 class="modal-title" id="delete-modal-title">确认删除站点</h2>
+          <button type="button" class="btn btn-icon-sm" data-close-modal title="关闭" aria-label="关闭">${iconSvg(X, 15, 2)}</button>
+        </div>
+        <div class="modal-body">
+          ${error ? `<div class="alert alert-danger">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
+          <p style="margin: 0; font-size: 14px; color: var(--text-primary);">
+            确定删除 <strong>${escapeHtml(site.name)}</strong>（<code>${escapeHtml(site.id)}</code>）吗？删除后前台会立刻同步移除。
+          </p>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal ${deleting ? 'disabled' : ''}>取消</button>
+          <button type="button" class="btn btn-danger" id="confirm-delete-btn" ${deleting ? 'disabled' : ''}>
+            ${deleting ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Trash2, 14, 2)}
+            <span>${deleting ? '删除中...' : '确认删除'}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderImportModal({ jsonText, error, importing }) {
+  return `
+    <div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+        <div class="modal-head">
+          <h2 class="modal-title" id="import-modal-title">批量导入 JSON</h2>
+          <button type="button" class="btn btn-icon-sm" data-close-modal title="关闭" aria-label="关闭">${iconSvg(X, 15, 2)}</button>
+        </div>
+        <div class="modal-body">
+          ${error ? `<div class="alert alert-danger">${iconSvg(AlertTriangle, 15, 2)}<span>${escapeHtml(error)}</span></div>` : ''}
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px;">
+            <label class="btn" style="height: 30px; font-size: 12px;">
+              ${iconSvg(Upload, 13, 2)}<span>选择 JSON 文件</span>
+              <input type="file" id="import-file-input" accept=".json,application/json" style="display: none;" />
+            </label>
+            <button type="button" class="btn" id="load-builtin-json-btn" style="height: 30px; font-size: 12px;"><span>填入内置 12 站点数据</span></button>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="import-json-textarea">粘贴站点数组 JSON（按 id 增量更新/插入）</label>
+            <textarea class="textarea textarea-mono" id="import-json-textarea" style="min-height: 220px;" placeholder='[{"id": "example", "name": "示例站", ...}]'>${escapeHtml(jsonText)}</textarea>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal ${importing ? 'disabled' : ''}>取消</button>
+          <button type="button" class="btn btn-primary" id="confirm-import-btn" ${importing ? 'disabled' : ''}>
+            ${importing ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Check, 14, 2)}
+            <span>${importing ? '写入中...' : '确认写入数据库'}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}

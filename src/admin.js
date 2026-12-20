@@ -15,21 +15,28 @@ import {
   Loader2,
   Save,
   Database,
+  Send,
+  ClipboardCheck,
+  LayoutList,
+  Users,
+  Lock,
 } from 'lucide';
 import { SITES as BUILTIN_SITES, VERIFIED_DATE as BUILTIN_DATE } from './data.js';
-import { normalizeSiteInput, slugifySiteId, validateSiteInput } from './model.js';
+import { ROLE_LABELS } from './model.js';
 import {
   isSupabaseConfigured,
   fetchPublicCatalog,
   getAdminSession,
   signInAdmin,
   signOutAdmin,
-  saveSite,
   updateSiteStatus,
-  deleteSite,
   reorderSites,
   saveSiteMeta,
   bulkUpsertSites,
+  fetchAllSubmissions,
+  fetchAdminUsers,
+  setAdminRoleByEmail,
+  removeAdminUser,
 } from './supabase.js';
 import {
   iconSvg,
@@ -38,29 +45,56 @@ import {
   renderLoginView,
   renderUnauthorizedView,
   renderAdminTable,
+  renderSubmissionsList,
+  renderAdminUsersSection,
+} from './admin-ui.js';
+import {
   renderSiteModal,
+  renderReviewModal,
   renderDeleteModal,
   renderImportModal,
-} from './admin-ui.js';
+} from './admin-modals.js';
+import {
+  bindSiteModalEvents,
+  bindReviewModalEvents,
+  bindDeleteModalEvents,
+  bindImportModalEvents,
+} from './admin-modal-handlers.js';
 
 const state = {
   authLoading: true,
   configured: isSupabaseConfigured,
   user: null,
+  role: 'anon',
   isAdmin: false,
+  isSuperAdmin: false,
   authError: null,
   loginEmail: '',
   loginSubmitting: false,
 
-  loadingData: false,
-  loadError: null,
+  activeTab: 'reviews',
+
+  loadingSites: false,
+  sitesError: null,
   sites: [],
   verifiedDate: BUILTIN_DATE,
   savingDate: false,
   busyId: null,
+  siteFilter: 'all',
+  siteQuery: '',
 
-  filter: 'all',
-  query: '',
+  loadingSubmissions: false,
+  submissionsError: null,
+  submissions: [],
+  reviewFilter: 'pending',
+
+  loadingAdmins: false,
+  adminsError: null,
+  admins: [],
+  addAdminEmail: '',
+  addAdminRole: 'admin',
+  addingAdmin: false,
+  busyAdminUid: null,
 
   modal: null,
 };
@@ -69,10 +103,7 @@ let toastTimer = null;
 
 function todayIsoDate() {
   const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
 function showToast(message) {
@@ -81,9 +112,7 @@ function showToast(message) {
   toastEl.innerHTML = `${iconSvg(Check, 15, 2.2)}<span>${escapeHtml(message)}</span>`;
   toastEl.classList.add('is-visible');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastEl.classList.remove('is-visible');
-  }, 2400);
+  toastTimer = setTimeout(() => toastEl.classList.remove('is-visible'), 2500);
 }
 
 async function copyRawText(text, successMsg) {
@@ -122,17 +151,18 @@ function createEmptyDraft() {
     inviteReward: '',
     concurrency: '未标明',
     links: [{ label: '邀请链接', url: '', channel: 'web' }],
+    submitterNote: '',
     idTouched: false,
   };
 }
 
 function getFilteredSites() {
-  const q = state.query.trim().toLowerCase();
+  const q = state.siteQuery.trim().toLowerCase();
   return state.sites.filter((site) => {
-    if (state.filter === 'active' && site.status !== 'active') return false;
-    if (state.filter === 'paused' && site.status !== 'paused') return false;
-    if (state.filter === 'image' && site.category !== 'image') return false;
-    if (state.filter === 'checkin' && !site.hasCheckin) return false;
+    if (state.siteFilter === 'active' && site.status !== 'active') return false;
+    if (state.siteFilter === 'paused' && site.status !== 'paused') return false;
+    if (state.siteFilter === 'image' && site.category !== 'image') return false;
+    if (state.siteFilter === 'checkin' && !site.hasCheckin) return false;
     if (!q) return true;
     const hay = [
       site.id,
@@ -149,14 +179,13 @@ function getFilteredSites() {
   });
 }
 
-function getFilterCounts() {
-  return {
-    all: state.sites.length,
-    active: state.sites.filter((s) => s.status === 'active').length,
-    paused: state.sites.filter((s) => s.status === 'paused').length,
-    image: state.sites.filter((s) => s.category === 'image').length,
-    checkin: state.sites.filter((s) => s.hasCheckin).length,
-  };
+function getFilteredSubmissions() {
+  if (state.reviewFilter === 'all') return state.submissions;
+  return state.submissions.filter((s) => s.reviewStatus === state.reviewFilter);
+}
+
+function getModalCtx() {
+  return { state, render, renderModalRoot, loadSitesData, loadSubmissionsData, showToast };
 }
 
 function renderModalRoot() {
@@ -167,54 +196,184 @@ function renderModalRoot() {
     return;
   }
 
+  const ctx = getModalCtx();
   if (state.modal.type === 'site') {
     modalRoot.innerHTML = renderSiteModal(state.modal);
-    bindSiteModalEvents();
+    bindSiteModalEvents(ctx);
+  } else if (state.modal.type === 'review') {
+    modalRoot.innerHTML = renderReviewModal(state.modal);
+    bindReviewModalEvents(ctx);
   } else if (state.modal.type === 'delete') {
     modalRoot.innerHTML = renderDeleteModal(state.modal);
-    bindDeleteModalEvents();
+    bindDeleteModalEvents(ctx);
   } else if (state.modal.type === 'import') {
     modalRoot.innerHTML = renderImportModal(state.modal);
-    bindImportModalEvents();
+    bindImportModalEvents(ctx);
   }
 }
 
-function renderTableRegion() {
-  const region = document.getElementById('admin-table-region');
-  if (!region) return;
-
-  if (state.loadingData && state.sites.length === 0) {
-    region.innerHTML = `
-      <div class="empty-state">
-        <div>${iconSvg(Loader2, 24, 2, 'spin')}</div>
-        <p>正在从数据库加载站点列表...</p>
-      </div>
-    `;
-    return;
-  }
+function renderSitesTabBody() {
+  const counts = {
+    all: state.sites.length,
+    active: state.sites.filter((s) => s.status === 'active').length,
+    paused: state.sites.filter((s) => s.status === 'paused').length,
+    checkin: state.sites.filter((s) => s.hasCheckin).length,
+    image: state.sites.filter((s) => s.category === 'image').length,
+  };
+  const filterDefs = [
+    { key: 'all', label: '全部', count: counts.all },
+    { key: 'active', label: '可用', count: counts.active },
+    { key: 'paused', label: '拉闸中', count: counts.paused },
+    { key: 'checkin', label: '有签到', count: counts.checkin },
+    { key: 'image', label: '生图', count: counts.image },
+  ];
 
   const filtered = getFilteredSites();
-  const canReorder = state.filter === 'all' && state.query.trim() === '';
+  const canReorder = state.isSuperAdmin && state.siteFilter === 'all' && state.siteQuery.trim() === '';
 
-  const errorBanner = state.loadError
-    ? `<div class="alert alert-danger" role="alert">${iconSvg(Database, 15, 2)}<span>${escapeHtml(state.loadError)}</span></div>`
-    : '';
+  const metaBand = state.isSuperAdmin
+    ? `
+      <section class="meta-band" aria-label="全局核查日期与数据操作">
+        <div class="container meta-band-row">
+          <div class="meta-date-group">
+            <label class="meta-date-label" for="meta-verified-date">${iconSvg(CalendarCheck2, 14, 2)} 核查日期</label>
+            <input type="date" id="meta-verified-date" class="meta-date-input" value="${escapeHtml(state.verifiedDate)}" />
+            <button type="button" class="btn" id="set-today-btn" style="height: 34px; padding: 0 10px;">今天</button>
+            <button type="button" class="btn" id="save-date-btn" ${state.savingDate ? 'disabled' : ''}>
+              ${state.savingDate ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Save, 14, 2)}<span>保存日期</span>
+            </button>
+          </div>
+          <div class="meta-actions">
+            <button type="button" class="btn" id="refresh-data-btn" ${state.loadingSites ? 'disabled' : ''}>${iconSvg(RefreshCw, 14, 2, state.loadingSites ? 'spin' : '')}<span>刷新</span></button>
+            <button type="button" class="btn" id="export-json-btn">${iconSvg(Download, 14, 2)}<span>导出</span></button>
+            <button type="button" class="btn" id="open-import-btn">${iconSvg(Upload, 14, 2)}<span>导入</span></button>
+            <button type="button" class="btn btn-primary" id="open-add-site-btn">${iconSvg(Plus, 14, 2.2)}<span>新增站点</span></button>
+          </div>
+        </div>
+      </section>
+    `
+    : `
+      <section class="meta-band" aria-label="管理员站点操作">
+        <div class="container meta-band-row">
+          <div class="meta-date-group">
+            <span class="meta-date-label">${iconSvg(CalendarCheck2, 14, 2)} 核查日期：<code>${escapeHtml(state.verifiedDate)}</code></span>
+            <span class="lock-note">${iconSvg(Lock, 12, 2.2)}<span>普通管理员无删除权限；新增公益站需超管审核</span></span>
+          </div>
+          <div class="meta-actions">
+            <button type="button" class="btn" id="refresh-data-btn" ${state.loadingSites ? 'disabled' : ''}>${iconSvg(RefreshCw, 14, 2, state.loadingSites ? 'spin' : '')}<span>刷新</span></button>
+            <button type="button" class="btn" id="export-json-btn">${iconSvg(Download, 14, 2)}<span>导出</span></button>
+            <button type="button" class="btn btn-primary" id="open-add-site-btn">${iconSvg(Send, 14, 2)}<span>提交新公益站</span></button>
+          </div>
+        </div>
+      </section>
+    `;
 
-  region.innerHTML = `
-    ${errorBanner}
-    <div class="results-meta">
-      <span>显示 ${filtered.length} / ${state.sites.length} 个站点</span>
-      <span>${canReorder ? '可直接点击上下箭头调整前台顺序' : '清除筛选/搜索后可调整顺序'}</span>
-    </div>
-    ${renderAdminTable({
-      sites: filtered,
-      totalCount: state.sites.length,
-      canReorder,
-      busyId: state.busyId,
-    })}
+  return `
+    ${metaBand}
+    <section class="toolbar-band" aria-label="筛选与搜索">
+      <div class="container toolbar-row">
+        <div class="filter-tabs" role="group">
+          ${filterDefs
+            .map(
+              (f) => `<button type="button" class="filter-tab ${state.siteFilter === f.key ? 'is-active' : ''}" data-admin-filter="${f.key}"><span>${f.label}</span><span class="filter-count">${f.count}</span></button>`
+            )
+            .join('')}
+        </div>
+        <div class="toolbar-controls">
+          <div class="search-box">
+            <span class="search-icon">${iconSvg(Search, 14, 2)}</span>
+            <input type="search" id="admin-search-input" class="search-input" placeholder="搜索站点名称、ID 或链接..." value="${escapeHtml(state.siteQuery)}" aria-label="搜索站点" />
+            ${state.siteQuery ? `<button type="button" class="search-clear" id="admin-search-clear" title="清除搜索" aria-label="清除搜索">${iconSvg(X, 13, 2)}</button>` : ''}
+          </div>
+        </div>
+      </div>
+    </section>
+    <main class="main-content">
+      <div class="container" id="admin-table-region">
+        ${state.sitesError ? `<div class="alert alert-danger">${iconSvg(Database, 15, 2)}<span>${escapeHtml(state.sitesError)}</span></div>` : ''}
+        <div class="results-meta">
+          <span>显示 ${filtered.length} / ${state.sites.length} 个已上架站点</span>
+          <span>${state.isSuperAdmin ? (canReorder ? '可点击上下箭头调整前台顺序' : '清除筛选/搜索后可调序') : '仅支持编辑和切换拉闸状态'}</span>
+        </div>
+        ${renderAdminTable({
+          sites: filtered,
+          totalCount: state.sites.length,
+          canReorder,
+          isSuperAdmin: state.isSuperAdmin,
+          busyId: state.busyId,
+        })}
+      </div>
+    </main>
   `;
+}
 
-  bindTableRegionEvents();
+function renderReviewsTabBody() {
+  const counts = {
+    pending: state.submissions.filter((s) => s.reviewStatus === 'pending').length,
+    approved: state.submissions.filter((s) => s.reviewStatus === 'approved').length,
+    rejected: state.submissions.filter((s) => s.reviewStatus === 'rejected').length,
+    all: state.submissions.length,
+  };
+  const filterDefs = [
+    { key: 'pending', label: '待审核', count: counts.pending },
+    { key: 'approved', label: '已通过', count: counts.approved },
+    { key: 'rejected', label: '已拒绝', count: counts.rejected },
+    { key: 'all', label: '全部', count: counts.all },
+  ];
+  const filtered = getFilteredSubmissions();
+
+  return `
+    <section class="toolbar-band" aria-label="投稿审核筛选">
+      <div class="container toolbar-row">
+        <div class="filter-tabs" role="group">
+          ${filterDefs
+            .map(
+              (f) => `<button type="button" class="filter-tab ${state.reviewFilter === f.key ? 'is-active' : ''}" data-review-filter="${f.key}"><span>${f.label}</span><span class="filter-count">${f.count}</span></button>`
+            )
+            .join('')}
+        </div>
+        <div class="meta-actions">
+          <button type="button" class="btn" id="refresh-reviews-btn" ${state.loadingSubmissions ? 'disabled' : ''}>
+            ${iconSvg(RefreshCw, 14, 2, state.loadingSubmissions ? 'spin' : '')}<span>刷新队列</span>
+          </button>
+          <button type="button" class="btn btn-primary" id="open-add-site-btn">
+            ${iconSvg(state.isSuperAdmin ? Plus : Send, 14, 2)}
+            <span>${state.isSuperAdmin ? '直接新增站点' : '提交新公益站'}</span>
+          </button>
+        </div>
+      </div>
+    </section>
+    <main class="main-content">
+      <div class="container" id="admin-reviews-region">
+        ${state.submissionsError ? `<div class="alert alert-danger">${iconSvg(Database, 15, 2)}<span>${escapeHtml(state.submissionsError)}</span></div>` : ''}
+        ${renderSubmissionsList({
+          submissions: filtered,
+          reviewerRole: state.role,
+          reviewerUid: state.user?.id,
+          loading: state.loadingSubmissions,
+        })}
+      </div>
+    </main>
+  `;
+}
+
+function renderAdminsTabBody() {
+  return `
+    <main class="main-content">
+      <div class="container" id="admin-users-region">
+        ${renderAdminUsersSection({
+          admins: state.admins,
+          currentUserId: state.user?.id,
+          loading: state.loadingAdmins,
+          error: state.adminsError,
+          addEmail: state.addAdminEmail,
+          addRole: state.addAdminRole,
+          submitting: state.addingAdmin,
+          busyUserId: state.busyAdminUid,
+        })}
+      </div>
+    </main>
+  `;
 }
 
 function render() {
@@ -232,7 +391,7 @@ function render() {
         <main class="admin-auth-main">
           <section class="auth-panel" style="text-align: center; padding: 36px 24px;">
             <div>${iconSvg(Loader2, 24, 2, 'spin')}</div>
-            <p style="margin: 12px 0 0; color: var(--text-muted);">正在验证管理员会话...</p>
+            <p style="margin: 12px 0 0; color: var(--text-muted);">正在验证管理员会话与角色权限...</p>
           </section>
         </main>
       </div>
@@ -260,14 +419,11 @@ function render() {
     return;
   }
 
-  const counts = getFilterCounts();
-  const filterDefs = [
-    { key: 'all', label: '全部', count: counts.all },
-    { key: 'active', label: '可用', count: counts.active },
-    { key: 'paused', label: '拉闸中', count: counts.paused },
-    { key: 'checkin', label: '有签到', count: counts.checkin },
-    { key: 'image', label: '生图', count: counts.image },
-  ];
+  if (state.activeTab === 'admins' && !state.isSuperAdmin) {
+    state.activeTab = 'reviews';
+  }
+
+  const pendingReviewsCount = state.submissions.filter((s) => s.reviewStatus === 'pending').length;
 
   app.innerHTML = `
     <header class="topbar">
@@ -276,100 +432,67 @@ function render() {
           <span class="brand-mark">${iconSvg(ShieldCheck, 18, 2.2)}</span>
           <div class="brand-title-group">
             <h1 class="brand-title">公益站管理后台</h1>
-            <span class="verified-badge">${iconSvg(Database, 12, 2.2)}Supabase 实时库</span>
+            <span class="pill ${state.isSuperAdmin ? 'pill-super' : 'pill-admin-role'}">${escapeHtml(ROLE_LABELS[state.role] || state.role)}</span>
           </div>
         </div>
         <div class="topbar-actions">
           <span class="admin-user-pill" title="${escapeHtml(state.user.email || '')}">${escapeHtml(state.user.email || state.user.id)}</span>
-          <a class="btn" href="./" title="查看前台首页">
-            ${iconSvg(ArrowLeft, 14, 2)}
-            <span>前台首页</span>
-          </a>
-          <button type="button" class="btn btn-icon" id="admin-signout-btn" title="退出登录" aria-label="退出登录">
-            ${iconSvg(LogOut, 15, 2)}
-          </button>
+          <a class="btn" href="./submit.html">${iconSvg(Send, 14, 2)}<span>投稿页</span></a>
+          <a class="btn" href="./">${iconSvg(ArrowLeft, 14, 2)}<span>前台首页</span></a>
+          <button type="button" class="btn btn-icon" id="admin-signout-btn" title="退出登录" aria-label="退出登录">${iconSvg(LogOut, 15, 2)}</button>
         </div>
       </div>
     </header>
 
-    <section class="meta-band" aria-label="全局核查日期与数据操作">
-      <div class="container meta-band-row">
-        <div class="meta-date-group">
-          <label class="meta-date-label" for="meta-verified-date">${iconSvg(CalendarCheck2, 14, 2)} 核查日期</label>
-          <input type="date" id="meta-verified-date" class="meta-date-input" value="${escapeHtml(state.verifiedDate)}" />
-          <button type="button" class="btn" id="set-today-btn" style="height: 34px; padding: 0 10px;">今天</button>
-          <button type="button" class="btn" id="save-date-btn" ${state.savingDate ? 'disabled' : ''}>
-            ${state.savingDate ? iconSvg(Loader2, 14, 2, 'spin') : iconSvg(Save, 14, 2)}
-            <span>保存日期</span>
+    <section class="workspace-tabs-band">
+      <div class="container">
+        <div class="workspace-tabs" role="tablist">
+          <button type="button" class="workspace-tab ${state.activeTab === 'reviews' ? 'is-active' : ''}" data-workspace-tab="reviews">
+            ${iconSvg(ClipboardCheck, 15, 2)}<span>投稿审核</span>
+            <span class="tab-badge ${pendingReviewsCount > 0 ? 'is-pending' : ''}">${pendingReviewsCount}</span>
           </button>
-        </div>
-
-        <div class="meta-actions">
-          <button type="button" class="btn" id="refresh-data-btn" title="从数据库刷新" ${state.loadingData ? 'disabled' : ''}>
-            ${iconSvg(RefreshCw, 14, 2, state.loadingData ? 'spin' : '')}
-            <span>刷新</span>
+          <button type="button" class="workspace-tab ${state.activeTab === 'sites' ? 'is-active' : ''}" data-workspace-tab="sites">
+            ${iconSvg(LayoutList, 15, 2)}<span>站点管理</span>
+            <span class="tab-badge">${state.sites.length}</span>
           </button>
-          <button type="button" class="btn" id="export-json-btn" title="导出 JSON 备份">
-            ${iconSvg(Download, 14, 2)}
-            <span>导出</span>
-          </button>
-          <button type="button" class="btn" id="open-import-btn" title="批量导入 JSON">
-            ${iconSvg(Upload, 14, 2)}
-            <span>导入</span>
-          </button>
-          <button type="button" class="btn btn-primary" id="open-add-site-btn">
-            ${iconSvg(Plus, 14, 2.2)}
-            <span>新增站点</span>
-          </button>
+          ${
+            state.isSuperAdmin
+              ? `
+            <button type="button" class="workspace-tab ${state.activeTab === 'admins' ? 'is-active' : ''}" data-workspace-tab="admins">
+              ${iconSvg(Users, 15, 2)}<span>管理员分级</span>
+              <span class="tab-badge">${state.admins.length}</span>
+            </button>
+          `
+              : ''
+          }
         </div>
       </div>
     </section>
 
-    <section class="toolbar-band" aria-label="筛选与搜索">
-      <div class="container toolbar-row">
-        <div class="filter-tabs" role="group" aria-label="分类筛选">
-          ${filterDefs
-            .map(
-              (f) => `<button type="button" class="filter-tab ${state.filter === f.key ? 'is-active' : ''}" data-admin-filter="${f.key}"><span>${f.label}</span><span class="filter-count">${f.count}</span></button>`
-            )
-            .join('')}
-        </div>
-        <div class="toolbar-controls">
-          <div class="search-box">
-            <span class="search-icon">${iconSvg(Search, 14, 2)}</span>
-            <input type="search" id="admin-search-input" class="search-input" placeholder="搜索站点名称、ID 或链接..." value="${escapeHtml(state.query)}" aria-label="搜索站点" />
-            ${state.query ? `<button type="button" class="search-clear" id="admin-search-clear" title="清除搜索" aria-label="清除搜索">${iconSvg(X, 13, 2)}</button>` : ''}
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <main class="main-content">
-      <div class="container" id="admin-table-region"></div>
-    </main>
+    ${
+      state.activeTab === 'reviews'
+        ? renderReviewsTabBody()
+        : state.activeTab === 'admins'
+          ? renderAdminsTabBody()
+          : renderSitesTabBody()
+    }
 
     <div id="admin-modal-root"></div>
     <div id="admin-toast" class="toast" role="status" aria-live="polite"></div>
   `;
 
   bindWorkspaceEvents();
-  renderTableRegion();
   renderModalRoot();
 }
 
 function bindLoginEvents() {
-  const form = document.getElementById('login-form');
-  if (!form) return;
-  form.addEventListener('submit', async (e) => {
+  document.getElementById('login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const emailInput = document.getElementById('login-email');
-    const passwordInput = document.getElementById('login-password');
-    state.loginEmail = emailInput.value.trim();
-    const password = passwordInput.value;
+    state.loginEmail = document.getElementById('login-email').value.trim();
+    const password = document.getElementById('login-password').value;
     state.authError = null;
     state.loginSubmitting = true;
     render();
-
     try {
       await signInAdmin(state.loginEmail, password);
       await refreshAuthAndData();
@@ -382,29 +505,31 @@ function bindLoginEvents() {
 }
 
 function bindUnauthorizedEvents() {
-  const copyBtn = document.getElementById('copy-grant-sql-btn');
-  if (copyBtn) {
-    copyBtn.addEventListener('click', () => {
-      const sql = document.getElementById('grant-sql-text')?.textContent || '';
-      void copyRawText(sql, '已复制授权 SQL');
-    });
-  }
-  const recheckBtn = document.getElementById('recheck-admin-btn');
-  if (recheckBtn) {
-    recheckBtn.addEventListener('click', () => {
-      void refreshAuthAndData();
-    });
-  }
-  const signoutBtn = document.getElementById('signout-btn');
-  if (signoutBtn) {
-    signoutBtn.addEventListener('click', async () => {
-      await signOutAdmin();
-      state.user = null;
-      state.isAdmin = false;
-      state.authError = null;
-      render();
-    });
-  }
+  document.getElementById('copy-grant-sql-btn')?.addEventListener('click', () => {
+    const sql = document.getElementById('grant-sql-text')?.textContent || '';
+    void copyRawText(sql, '已复制授权 SQL');
+  });
+  document.getElementById('recheck-admin-btn')?.addEventListener('click', () => void refreshAuthAndData());
+  document.getElementById('signout-btn')?.addEventListener('click', async () => {
+    await signOutAdmin();
+    state.user = null;
+    state.role = 'anon';
+    state.isAdmin = false;
+    state.isSuperAdmin = false;
+    state.authError = null;
+    render();
+  });
+}
+
+function openAddSiteModal() {
+  state.modal = {
+    type: 'site',
+    mode: state.isSuperAdmin ? 'create' : 'submit-approval',
+    draft: createEmptyDraft(),
+    error: null,
+    saving: false,
+  };
+  renderModalRoot();
 }
 
 function bindWorkspaceEvents() {
@@ -412,13 +537,53 @@ function bindWorkspaceEvents() {
     try {
       await signOutAdmin();
       state.user = null;
+      state.role = 'anon';
       state.isAdmin = false;
+      state.isSuperAdmin = false;
       state.sites = [];
+      state.submissions = [];
+      state.admins = [];
       state.modal = null;
       render();
     } catch (err) {
       showToast(err?.message || '退出失败');
     }
+  });
+
+  document.querySelectorAll('[data-workspace-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.dataset.workspaceTab;
+      render();
+      if (state.activeTab === 'admins' && state.isSuperAdmin) void loadAdminsData();
+    });
+  });
+
+  document.getElementById('open-add-site-btn')?.addEventListener('click', openAddSiteModal);
+
+  document.querySelectorAll('[data-review-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.reviewFilter = btn.dataset.reviewFilter;
+      render();
+    });
+  });
+
+  document.getElementById('refresh-reviews-btn')?.addEventListener('click', () => void loadSubmissionsData(true));
+
+  document.getElementById('admin-reviews-region')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-review-action]');
+    if (!btn) return;
+    const sub = state.submissions.find((s) => s.submissionId === btn.dataset.subId);
+    if (!sub) return;
+    state.modal = {
+      type: 'review',
+      submission: sub,
+      decision: btn.dataset.reviewAction === 'approve' ? 'approved' : 'rejected',
+      siteIdOverride: sub.siteId,
+      reviewNote: '',
+      error: null,
+      submitting: false,
+    };
+    renderModalRoot();
   });
 
   const dateInput = document.getElementById('meta-verified-date');
@@ -430,10 +595,7 @@ function bindWorkspaceEvents() {
 
   document.getElementById('save-date-btn')?.addEventListener('click', async () => {
     const val = (dateInput?.value || '').trim();
-    if (!val) {
-      showToast('请输入有效日期');
-      return;
-    }
+    if (!val) return showToast('请输入有效日期');
     state.savingDate = true;
     render();
     try {
@@ -448,16 +610,10 @@ function bindWorkspaceEvents() {
     }
   });
 
-  document.getElementById('refresh-data-btn')?.addEventListener('click', () => {
-    void loadSitesData(true);
-  });
+  document.getElementById('refresh-data-btn')?.addEventListener('click', () => void loadSitesData(true));
 
   document.getElementById('export-json-btn')?.addEventListener('click', () => {
-    const payload = {
-      verifiedDate: state.verifiedDate,
-      exportedAt: new Date().toISOString(),
-      sites: state.sites,
-    };
+    const payload = { verifiedDate: state.verifiedDate, exportedAt: new Date().toISOString(), sites: state.sites };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -473,80 +629,50 @@ function bindWorkspaceEvents() {
     renderModalRoot();
   });
 
-  document.getElementById('open-add-site-btn')?.addEventListener('click', () => {
-    state.modal = { type: 'site', mode: 'create', draft: createEmptyDraft(), error: null, saving: false };
-    renderModalRoot();
-  });
-
   document.querySelectorAll('[data-admin-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      state.filter = btn.dataset.adminFilter;
-      document.querySelectorAll('[data-admin-filter]').forEach((b) => {
-        b.classList.toggle('is-active', b.dataset.adminFilter === state.filter);
-      });
-      renderTableRegion();
+      state.siteFilter = btn.dataset.adminFilter;
+      render();
     });
   });
 
-  const searchInput = document.getElementById('admin-search-input');
-  searchInput?.addEventListener('input', (e) => {
-    state.query = e.target.value;
-    renderTableRegion();
-    const existing = document.getElementById('admin-search-clear');
-    if (state.query && !existing) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.id = 'admin-search-clear';
-      btn.className = 'search-clear';
-      btn.title = '清除搜索';
-      btn.setAttribute('aria-label', '清除搜索');
-      btn.innerHTML = iconSvg(X, 13, 2);
-      btn.addEventListener('click', () => {
-        state.query = '';
-        searchInput.value = '';
-        btn.remove();
-        renderTableRegion();
-        searchInput.focus();
-      });
-      searchInput.parentElement.appendChild(btn);
-    } else if (!state.query && existing) {
-      existing.remove();
+  document.getElementById('admin-search-input')?.addEventListener('input', (e) => {
+    state.siteQuery = e.target.value;
+    const region = document.getElementById('admin-table-region');
+    if (region) {
+      const filtered = getFilteredSites();
+      const canReorder = state.isSuperAdmin && state.siteFilter === 'all' && state.siteQuery.trim() === '';
+      region.innerHTML = `
+        <div class="results-meta"><span>显示 ${filtered.length} / ${state.sites.length} 个已上架站点</span><span>${state.isSuperAdmin ? (canReorder ? '可点击上下箭头调整前台顺序' : '清除筛选/搜索后可调序') : '仅支持编辑和切换拉闸状态'}</span></div>
+        ${renderAdminTable({ sites: filtered, totalCount: state.sites.length, canReorder, isSuperAdmin: state.isSuperAdmin, busyId: state.busyId })}
+      `;
     }
   });
 
   document.getElementById('admin-search-clear')?.addEventListener('click', () => {
-    state.query = '';
-    if (searchInput) searchInput.value = '';
-    document.getElementById('admin-search-clear')?.remove();
-    renderTableRegion();
-    searchInput?.focus();
+    state.siteQuery = '';
+    render();
+    document.getElementById('admin-search-input')?.focus();
   });
-}
 
-function bindTableRegionEvents() {
   document.getElementById('seed-builtin-btn')?.addEventListener('click', async () => {
-    state.loadingData = true;
-    renderTableRegion();
+    state.loadingSites = true;
+    render();
     try {
       await bulkUpsertSites(BUILTIN_SITES);
       await saveSiteMeta('verified_date', BUILTIN_DATE);
       await loadSitesData(false);
       showToast(`已导入 ${BUILTIN_SITES.length} 个初始站点`);
     } catch (err) {
-      state.loadError = err?.message || '导入失败';
-      state.loadingData = false;
-      renderTableRegion();
+      state.sitesError = err?.message || '导入失败';
+      state.loadingSites = false;
+      render();
     }
   });
 
-  document.getElementById('empty-add-site-btn')?.addEventListener('click', () => {
-    state.modal = { type: 'site', mode: 'create', draft: createEmptyDraft(), error: null, saving: false };
-    renderModalRoot();
-  });
+  document.getElementById('empty-add-site-btn')?.addEventListener('click', openAddSiteModal);
 
-  const region = document.getElementById('admin-table-region');
-  if (!region) return;
-  region.onclick = async (e) => {
+  document.getElementById('admin-table-region')?.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn || btn.disabled) return;
     const action = btn.dataset.action;
@@ -559,22 +685,18 @@ function bindTableRegionEvents() {
       state.modal = {
         type: 'site',
         mode: 'edit',
-        draft: {
-          ...site,
-          links: (site.links || []).map((l) => ({ ...l })),
-          idTouched: true,
-        },
+        draft: { ...site, links: (site.links || []).map((l) => ({ ...l })), idTouched: true },
         error: null,
         saving: false,
       };
       renderModalRoot();
-    } else if (action === 'delete') {
+    } else if (action === 'delete' && state.isSuperAdmin) {
       state.modal = { type: 'delete', site, deleting: false, error: null };
       renderModalRoot();
     } else if (action === 'toggle-status') {
       const nextStatus = site.status === 'paused' ? 'active' : 'paused';
       state.busyId = id;
-      renderTableRegion();
+      render();
       try {
         const updated = await updateSiteStatus(id, nextStatus);
         state.sites[idx] = updated;
@@ -585,13 +707,13 @@ function bindTableRegionEvents() {
         state.busyId = null;
         render();
       }
-    } else if (action === 'move-up' || action === 'move-down') {
+    } else if ((action === 'move-up' || action === 'move-down') && state.isSuperAdmin) {
       const targetIdx = action === 'move-up' ? idx - 1 : idx + 1;
       if (targetIdx < 0 || targetIdx >= state.sites.length) return;
       const reordered = [...state.sites];
       [reordered[idx], reordered[targetIdx]] = [reordered[targetIdx], reordered[idx]];
       state.busyId = id;
-      renderTableRegion();
+      render();
       try {
         await reorderSites(reordered.map((s) => s.id));
         state.sites = reordered.map((s, i) => ({ ...s, sortOrder: (i + 1) * 10 }));
@@ -600,281 +722,102 @@ function bindTableRegionEvents() {
         showToast(err?.message || '调整顺序失败');
       } finally {
         state.busyId = null;
-        renderTableRegion();
+        render();
       }
     }
-  };
-}
-
-function syncDraftFromForm() {
-  if (!state.modal || state.modal.type !== 'site') return;
-  const form = document.getElementById('site-editor-form');
-  if (!form) return;
-  const draft = state.modal.draft;
-
-  draft.name = form.querySelector('#field-name')?.value ?? draft.name;
-  if (state.modal.mode === 'create') {
-    draft.id = form.querySelector('#field-id')?.value ?? draft.id;
-  }
-  draft.subtitle = form.querySelector('#field-subtitle')?.value ?? draft.subtitle;
-  draft.hasCheckin = Boolean(form.querySelector('#field-has-checkin')?.checked);
-  draft.checkinScore = form.querySelector('#field-checkin-score')?.value ?? '0';
-  draft.checkinHighlight = form.querySelector('#field-checkin-highlight')?.value ?? '';
-  draft.dailyCheckin = form.querySelector('#field-daily-checkin')?.value ?? '';
-  draft.concurrency = form.querySelector('#field-concurrency')?.value ?? '';
-  const concRaw = form.querySelector('#field-concurrency-value')?.value ?? '';
-  draft.concurrencyValue = concRaw === '' ? null : concRaw;
-  draft.signupBonus = form.querySelector('#field-signup-bonus')?.value ?? '';
-  draft.inviteReward = form.querySelector('#field-invite-reward')?.value ?? '';
-
-  const linkRows = [...form.querySelectorAll('[data-link-index]')];
-  draft.links = linkRows.map((row) => ({
-    label: row.querySelector('[data-link-field="label"]')?.value ?? '',
-    url: row.querySelector('[data-link-field="url"]')?.value ?? '',
-    channel: row.querySelector('[data-link-field="channel"]')?.value ?? 'web',
-  }));
-}
-
-function bindSiteModalEvents() {
-  const backdrop = document.getElementById('modal-backdrop');
-  const form = document.getElementById('site-editor-form');
-  if (!backdrop || !form) return;
-
-  backdrop.querySelectorAll('[data-close-modal]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (state.modal?.saving) return;
-      state.modal = null;
-      renderModalRoot();
-    });
   });
 
-  const nameInput = form.querySelector('#field-name');
-  const idInput = form.querySelector('#field-id');
-  if (state.modal.mode === 'create' && nameInput && idInput) {
-    idInput.addEventListener('input', () => {
-      state.modal.draft.idTouched = idInput.value.trim().length > 0;
-    });
-    nameInput.addEventListener('input', () => {
-      if (!state.modal.draft.idTouched) {
-        const autoId = slugifySiteId(nameInput.value);
-        idInput.value = autoId;
-        state.modal.draft.id = autoId;
-      }
-    });
-  }
-
-  form.querySelectorAll('[data-set-status]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      syncDraftFromForm();
-      state.modal.draft.status = btn.dataset.setStatus;
-      renderModalRoot();
-    });
-  });
-
-  form.querySelectorAll('[data-set-category]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      syncDraftFromForm();
-      state.modal.draft.category = btn.dataset.setCategory;
-      renderModalRoot();
-    });
-  });
-
-  form.querySelector('#field-has-checkin')?.addEventListener('change', (e) => {
-    syncDraftFromForm();
-    state.modal.draft.hasCheckin = e.target.checked;
-    if (!e.target.checked) {
-      state.modal.draft.checkinScore = 0;
-      if (!state.modal.draft.checkinHighlight) state.modal.draft.checkinHighlight = '无';
-      if (!state.modal.draft.dailyCheckin) state.modal.draft.dailyCheckin = '无';
-    }
-    renderModalRoot();
-  });
-
-  form.querySelector('#add-link-row-btn')?.addEventListener('click', () => {
-    syncDraftFromForm();
-    state.modal.draft.links.push({ label: '邀请链接', url: '', channel: 'web' });
-    renderModalRoot();
-  });
-
-  form.querySelectorAll('[data-remove-link]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      syncDraftFromForm();
-      const idx = Number(btn.dataset.removeLink);
-      if (state.modal.draft.links.length > 1) {
-        state.modal.draft.links.splice(idx, 1);
-        renderModalRoot();
-      }
-    });
-  });
-
-  form.querySelectorAll('[data-link-field="url"]').forEach((urlInput) => {
-    urlInput.addEventListener('change', () => {
-      const row = urlInput.closest('[data-link-index]');
-      const channelSelect = row?.querySelector('[data-link-field="channel"]');
-      if (channelSelect && /^https?:\/\/(t\.me|telegram\.me)\//i.test(urlInput.value.trim())) {
-        channelSelect.value = 'telegram';
-      }
-    });
-  });
-
-  form.addEventListener('submit', async (e) => {
+  document.getElementById('add-admin-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    syncDraftFromForm();
-    const normalized = normalizeSiteInput(state.modal.draft);
-    const check = validateSiteInput(normalized);
-    if (!check.ok) {
-      state.modal.error = check.errors[0];
-      renderModalRoot();
-      return;
-    }
-
-    if (state.modal.mode === 'create' && state.sites.some((s) => s.id === normalized.id)) {
-      state.modal.error = `站点 ID「${normalized.id}」已存在，请换一个 ID。`;
-      renderModalRoot();
-      return;
-    }
-
-    const nextOrder =
-      state.modal.mode === 'edit'
-        ? state.modal.draft.sortOrder
-        : state.sites.reduce((max, s) => Math.max(max, s.sortOrder || 0), 0) + 10;
-
-    state.modal.error = null;
-    state.modal.saving = true;
-    renderModalRoot();
-
+    state.addAdminEmail = document.getElementById('add-admin-email')?.value?.trim() || '';
+    state.addAdminRole = document.getElementById('add-admin-role')?.value || 'admin';
+    state.adminsError = null;
+    state.addingAdmin = true;
+    render();
     try {
-      await saveSite(normalized, nextOrder);
-      const actionName = state.modal.mode === 'edit' ? '更新' : '新增';
-      state.modal = null;
-      await loadSitesData(false);
-      showToast(`已${actionName}站点「${normalized.name}」`);
+      await setAdminRoleByEmail(state.addAdminEmail, state.addAdminRole);
+      showToast(`已将 ${state.addAdminEmail} 设为${ROLE_LABELS[state.addAdminRole]}`);
+      state.addAdminEmail = '';
+      await loadAdminsData();
     } catch (err) {
-      state.modal.saving = false;
-      state.modal.error = err?.message || '保存失败';
-      renderModalRoot();
+      state.adminsError = err?.message || '设置管理员失败';
+    } finally {
+      state.addingAdmin = false;
+      render();
     }
   });
-}
 
-function bindDeleteModalEvents() {
-  const backdrop = document.getElementById('modal-backdrop');
-  if (!backdrop) return;
-  backdrop.querySelectorAll('[data-close-modal]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (state.modal?.deleting) return;
-      state.modal = null;
-      renderModalRoot();
-    });
-  });
-
-  document.getElementById('confirm-delete-btn')?.addEventListener('click', async () => {
-    const target = state.modal.site;
-    state.modal.deleting = true;
-    state.modal.error = null;
-    renderModalRoot();
-
+  document.getElementById('admin-users-region')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-role-action]');
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.roleAction;
+    const uid = btn.dataset.userId;
+    const email = btn.dataset.email;
+    state.busyAdminUid = uid;
+    state.adminsError = null;
+    render();
     try {
-      await deleteSite(target.id);
-      state.modal = null;
-      await loadSitesData(false);
-      showToast(`已删除站点「${target.name}」`);
-    } catch (err) {
-      state.modal.deleting = false;
-      state.modal.error = err?.message || '删除失败';
-      renderModalRoot();
-    }
-  });
-}
-
-function bindImportModalEvents() {
-  const backdrop = document.getElementById('modal-backdrop');
-  const textarea = document.getElementById('import-json-textarea');
-  if (!backdrop || !textarea) return;
-
-  backdrop.querySelectorAll('[data-close-modal]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (state.modal?.importing) return;
-      state.modal = null;
-      renderModalRoot();
-    });
-  });
-
-  document.getElementById('import-file-input')?.addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    state.modal.jsonText = text;
-    textarea.value = text;
-  });
-
-  document.getElementById('load-builtin-json-btn')?.addEventListener('click', () => {
-    const text = JSON.stringify(BUILTIN_SITES, null, 2);
-    state.modal.jsonText = text;
-    textarea.value = text;
-  });
-
-  document.getElementById('confirm-import-btn')?.addEventListener('click', async () => {
-    const rawText = textarea.value.trim();
-    state.modal.jsonText = rawText;
-    if (!rawText) {
-      state.modal.error = '请先粘贴或选择 JSON 内容。';
-      renderModalRoot();
-      return;
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      state.modal.error = 'JSON 格式解析失败，请检查语法。';
-      renderModalRoot();
-      return;
-    }
-
-    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.sites) ? parsed.sites : null;
-    if (!list || list.length === 0) {
-      state.modal.error = '未找到有效的站点数组（支持 [...] 或 { "sites": [...] }）。';
-      renderModalRoot();
-      return;
-    }
-
-    state.modal.error = null;
-    state.modal.importing = true;
-    renderModalRoot();
-
-    try {
-      const saved = await bulkUpsertSites(list);
-      if (parsed && !Array.isArray(parsed) && typeof parsed.verifiedDate === 'string' && parsed.verifiedDate.trim()) {
-        await saveSiteMeta('verified_date', parsed.verifiedDate.trim());
+      if (action === 'switch-role') {
+        const nextRole = btn.dataset.nextRole;
+        await setAdminRoleByEmail(email, nextRole);
+        showToast(`已调整 ${email} 为${ROLE_LABELS[nextRole]}`);
+      } else if (action === 'remove-admin') {
+        await removeAdminUser(uid);
+        showToast(`已移除 ${email || uid} 的管理员权限`);
       }
-      state.modal = null;
-      await loadSitesData(false);
-      showToast(`已成功写入 ${saved.length} 个站点`);
+      await loadAdminsData();
     } catch (err) {
-      state.modal.importing = false;
-      state.modal.error = err?.message || '批量导入失败';
-      renderModalRoot();
+      state.adminsError = err?.message || '操作失败';
+    } finally {
+      state.busyAdminUid = null;
+      render();
     }
   });
 }
 
-async function loadSitesData(notify) {
-  state.loadingData = true;
-  state.loadError = null;
-  renderTableRegion();
+async function loadSitesData(notify = false) {
+  state.loadingSites = true;
+  state.sitesError = null;
+  render();
   try {
     const data = await fetchPublicCatalog();
     state.sites = data.sites;
-    if (data.verifiedDate) {
-      state.verifiedDate = data.verifiedDate;
-    }
-    state.loadError = null;
+    if (data.verifiedDate) state.verifiedDate = data.verifiedDate;
     if (notify) showToast(`已同步 ${state.sites.length} 个站点`);
   } catch (err) {
-    state.loadError = err?.message || '加载失败';
+    state.sitesError = err?.message || '加载失败';
   } finally {
-    state.loadingData = false;
+    state.loadingSites = false;
+    render();
+  }
+}
+
+async function loadSubmissionsData(notify = false) {
+  state.loadingSubmissions = true;
+  state.submissionsError = null;
+  render();
+  try {
+    state.submissions = await fetchAllSubmissions();
+    if (notify) showToast(`已刷新 ${state.submissions.length} 条投稿记录`);
+  } catch (err) {
+    state.submissionsError = err?.message || '加载投稿队列失败';
+  } finally {
+    state.loadingSubmissions = false;
+    render();
+  }
+}
+
+async function loadAdminsData() {
+  if (!state.isSuperAdmin) return;
+  state.loadingAdmins = true;
+  state.adminsError = null;
+  render();
+  try {
+    state.admins = await fetchAdminUsers();
+  } catch (err) {
+    state.adminsError = err?.message || '加载管理员列表失败';
+  } finally {
+    state.loadingAdmins = false;
     render();
   }
 }
@@ -887,21 +830,37 @@ async function refreshAuthAndData() {
   const session = await getAdminSession();
   state.configured = session.configured;
   state.user = session.user;
+  state.role = session.role;
   state.isAdmin = session.isAdmin;
+  state.isSuperAdmin = session.isSuperAdmin;
   state.authError = session.error;
   state.authLoading = false;
   state.loginSubmitting = false;
 
   if (state.configured && state.user && state.isAdmin) {
     render();
-    await loadSitesData(false);
+    await Promise.all([
+      loadSitesData(false),
+      loadSubmissionsData(false),
+      state.isSuperAdmin ? loadAdminsData() : Promise.resolve(),
+    ]);
+    const hasPending = state.submissions.some((s) => s.reviewStatus === 'pending');
+    state.activeTab = hasPending ? 'reviews' : 'sites';
+    render();
   } else {
     render();
   }
 }
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && state.modal && !state.modal.saving && !state.modal.deleting && !state.modal.importing) {
+  if (
+    e.key === 'Escape' &&
+    state.modal &&
+    !state.modal.saving &&
+    !state.modal.deleting &&
+    !state.modal.importing &&
+    !state.modal.submitting
+  ) {
     state.modal = null;
     renderModalRoot();
   }
