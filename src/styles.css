@@ -164,7 +164,7 @@ button, input, select { font: inherit; letter-spacing: 0; color: inherit; }
 .btn.is-copied { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
 
 .kpi-band { background: var(--bg-surface); border-bottom: 1px solid var(--border); }
-.kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
 
 .kpi-item {
   padding: 14px 16px;
@@ -383,7 +383,7 @@ button, input, select { font: inherit; letter-spacing: 0; color: inherit; }
   .kpi-item { border-bottom: 1px solid var(--border); }
   .kpi-item:nth-child(2n) { border-right: none; }
   .kpi-item:nth-child(odd) { padding-left: 0; }
-  .kpi-item:nth-last-child(-n + 2) { border-bottom: none; }
+  .kpi-item:last-child { grid-column: 1 / -1; border-right: none; border-bottom: none; padding-left: 0; }
 }
 
 @media (max-width: 640px) {

@@ -997,3 +997,69 @@ grant execute on function public.normalize_site_name(text) to anon, authenticate
 grant execute on function public.extract_link_key(text) to anon, authenticated;
 grant execute on function public.extract_link_keys(jsonb) to anon, authenticated;
 grant execute on function public.check_site_duplicate(text, text, jsonb, uuid) to authenticated;
+-- Daily unique visitor counter (Beijing date Asia/Shanghai, deduplicated per visitor_hash per day)
+create table if not exists public.daily_visitors (
+  visit_date date not null default ((now() at time zone 'Asia/Shanghai')::date),
+  visitor_hash text not null,
+  created_at timestamptz not null default now(),
+  primary key (visit_date, visitor_hash)
+);
+
+create index if not exists daily_visitors_date_idx on public.daily_visitors (visit_date);
+
+alter table public.daily_visitors enable row level security;
+
+create or replace function public.get_daily_visit_stats()
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  today_bj date := (now() at time zone 'Asia/Shanghai')::date;
+  today_cnt integer;
+begin
+  select count(*)::integer into today_cnt
+  from public.daily_visitors
+  where visit_date = today_bj;
+
+  return jsonb_build_object(
+    'date', to_char(today_bj, 'YYYY-MM-DD'),
+    'today_visitors', coalesce(today_cnt, 0)
+  );
+end;
+$$;
+
+create or replace function public.record_daily_visit(p_visitor_hash text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  cleaned_hash text := trim(coalesce(p_visitor_hash, ''));
+  today_bj date := (now() at time zone 'Asia/Shanghai')::date;
+  today_cnt integer;
+begin
+  if cleaned_hash !~ '^[a-zA-Z0-9_-]{16,128}$' then
+    raise exception 'invalid visitor identifier' using errcode = '22023';
+  end if;
+
+  insert into public.daily_visitors (visit_date, visitor_hash)
+  values (today_bj, cleaned_hash)
+  on conflict (visit_date, visitor_hash) do nothing;
+
+  select count(*)::integer into today_cnt
+  from public.daily_visitors
+  where visit_date = today_bj;
+
+  return jsonb_build_object(
+    'date', to_char(today_bj, 'YYYY-MM-DD'),
+    'today_visitors', coalesce(today_cnt, 0)
+  );
+end;
+$$;
+
+grant execute on function public.get_daily_visit_stats() to anon, authenticated;
+grant execute on function public.record_daily_visit(text) to anon, authenticated;

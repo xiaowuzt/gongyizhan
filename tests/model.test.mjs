@@ -216,3 +216,11 @@ test('models and tags parse, deduplicate, and roundtrip through DB and submissio
   assert.deepEqual(restoredSub.tags, ['高并发', 'Claude']);
   assert.deepEqual(restoredSub.models, ['gpt-5', 'claude-opus-4-1']);
 });
+
+test('schema.sql defines daily_visitors with RLS and record_daily_visit RPC', () => {
+  const schema = fs.readFileSync(resolve(__dirname, '../supabase/schema.sql'), 'utf8');
+  assert.match(schema, /create table if not exists public\.daily_visitors/i);
+  assert.match(schema, /alter table public\.daily_visitors enable row level security/i);
+  assert.match(schema, /create or replace function public\.record_daily_visit\(/i);
+  assert.match(schema, /create or replace function public\.get_daily_visit_stats\(\)/i);
+});

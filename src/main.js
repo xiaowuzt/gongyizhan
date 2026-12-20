@@ -22,7 +22,7 @@ import {
   ChevronRight,
 } from 'lucide';
 import { SITES as FALLBACK_SITES, VERIFIED_DATE as FALLBACK_DATE } from './data.js';
-import { fetchPublicCatalog, isSupabaseConfigured } from './supabase.js';
+import { fetchPublicCatalog, isSupabaseConfigured, recordDailyVisit } from './supabase.js';
 import { renderDetailModal as mountDetailModal } from './detail-modal.js';
 
 const state = {
@@ -38,6 +38,7 @@ const state = {
   copiedKey: null,
   activeDetailId: null,
   detailModelQuery: '',
+  todayVisitors: null,
 };
 
 let toastTimer = null;
@@ -557,6 +558,7 @@ function renderApp() {
           <div class="kpi-item"><span class="kpi-label">正常可用</span><span class="kpi-value accent">${activeCount}</span></div>
           <div class="kpi-item"><span class="kpi-label">支持每日签到</span><span class="kpi-value">${checkinCount}</span></div>
           <div class="kpi-item"><span class="kpi-label">可用邀请入口</span><span class="kpi-value">${totalLinks}</span></div>
+          <div class="kpi-item"><span class="kpi-label">今日访问人数</span><span class="kpi-value" id="kpi-today-visitors">${state.todayVisitors === null ? '--' : state.todayVisitors}</span></div>
         </div>
       </div>
     </section>
@@ -761,6 +763,19 @@ async function loadRemoteCatalog() {
 }
 
 renderApp();
+async function trackDailyVisit() {
+  if (!isSupabaseConfigured) return;
+  try {
+    const res = await recordDailyVisit();
+    state.todayVisitors = res.todayVisitors;
+    const el = document.getElementById('kpi-today-visitors');
+    if (el) el.textContent = String(res.todayVisitors);
+  } catch {
+    // Non-blocking stats failure
+  }
+}
+
 if (isSupabaseConfigured) {
   void loadRemoteCatalog();
+  void trackDailyVisit();
 }

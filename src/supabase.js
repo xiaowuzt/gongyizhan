@@ -336,3 +336,45 @@ export async function removeAdminUser(userId) {
   });
   if (error) throw new Error(error.message);
 }
+
+const VISITOR_STORAGE_KEY = 'gongyizhan_visitor_id_v1';
+
+function getOrCreateVisitorId() {
+  try {
+    const existing = window.localStorage.getItem(VISITOR_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{16,128}$/.test(existing)) {
+      return existing;
+    }
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().replace(/-/g, '')
+        : `v${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem(VISITOR_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return `v${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
+  }
+}
+
+export async function recordDailyVisit() {
+  const client = requireClient();
+  const visitorHash = getOrCreateVisitorId();
+  const { data, error } = await client.rpc('record_daily_visit', {
+    p_visitor_hash: visitorHash,
+  });
+  if (error) throw new Error(error.message);
+  return {
+    date: data?.date || null,
+    todayVisitors: Number(data?.today_visitors ?? 0),
+  };
+}
+
+export async function fetchDailyVisitStats() {
+  const client = requireClient();
+  const { data, error } = await client.rpc('get_daily_visit_stats');
+  if (error) throw new Error(error.message);
+  return {
+    date: data?.date || null,
+    todayVisitors: Number(data?.today_visitors ?? 0),
+  };
+}
